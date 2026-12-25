@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { UserProfile } from '../services/firebase';
 import { testGeminiApiKey } from '../services/geminiService';
+import { importAllModels, testOpenRouterModel, getSelectedModel, setSelectedModel, OpenRouterModel } from '../services/openRouterService';
 
 interface UserSettingsModalProps {
   isOpen: boolean;
@@ -56,12 +57,27 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
   const [userGeminiKey, setUserGeminiKey] = useState(
     localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || process.env.GEMINI_API_KEY || ''
   );
-  const [userElevenLabsKey, setUserElevenLabsKey] = useState(
-    localStorage.getItem('user_custom_elevenlabs_key') || localStorage.getItem('elevenlabs_api_key') || ''
+  const [voiceStudioApiKey, setVoiceStudioApiKey] = useState(
+    localStorage.getItem('voicestudio_api_key') || ''
+  );
+  const [voiceStudioBaseUrl, setVoiceStudioBaseUrl] = useState(
+    localStorage.getItem('voicestudio_base_url') || 'http://localhost:3900'
   );
 
+  // OpenRouter (BYOK)
+  const [openRouterApiKey, setOpenRouterApiKey] = useState(
+    localStorage.getItem('openrouter_api_key') || ''
+  );
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
+  const [openRouterSearch, setOpenRouterSearch] = useState('');
+  const [selectedOpenRouterModel, setSelectedOpenRouterModel] = useState<string>(getSelectedModel());
+  const [importingModels, setImportingModels] = useState(false);
+  const [testingModelId, setTestingModelId] = useState<string | null>(null);
+  const [modelTestResults, setModelTestResults] = useState<Record<string, { success: boolean; message: string }>>({});
+
   const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const [showElevenKey, setShowElevenKey] = useState(false);
+  const [showVoiceStudioKey, setShowVoiceStudioKey] = useState(false);
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [testingGemini, setTestingGemini] = useState(false);
@@ -79,9 +95,10 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       setUserGeminiKey(
         localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || ''
       );
-      setUserElevenLabsKey(
-        localStorage.getItem('user_custom_elevenlabs_key') || localStorage.getItem('elevenlabs_api_key') || ''
-      );
+      setVoiceStudioApiKey(localStorage.getItem('voicestudio_api_key') || '');
+      setVoiceStudioBaseUrl(localStorage.getItem('voicestudio_base_url') || 'http://localhost:3900');
+      setOpenRouterApiKey(localStorage.getItem('openrouter_api_key') || '');
+      setSelectedOpenRouterModel(getSelectedModel());
     }
   }, [isOpen, initialTab, userProfile]);
 
@@ -94,7 +111,8 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
 
     try {
       const trimmedGemini = userGeminiKey.trim();
-      const trimmedEleven = userElevenLabsKey.trim();
+      const trimmedVoiceStudio = voiceStudioApiKey.trim();
+      const trimmedOpenRouter = openRouterApiKey.trim();
 
       localStorage.setItem('user_pen_name', penName);
       localStorage.setItem('user_author_bio', authorBio);
@@ -110,12 +128,17 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
         localStorage.removeItem('gemini_api_key');
       }
 
-      if (trimmedEleven) {
-        localStorage.setItem('user_custom_elevenlabs_key', trimmedEleven);
-        localStorage.setItem('elevenlabs_api_key', trimmedEleven);
+      if (trimmedVoiceStudio) {
+        localStorage.setItem('voicestudio_api_key', trimmedVoiceStudio);
       } else {
-        localStorage.removeItem('user_custom_elevenlabs_key');
-        localStorage.removeItem('elevenlabs_api_key');
+        localStorage.removeItem('voicestudio_api_key');
+      }
+      localStorage.setItem('voicestudio_base_url', voiceStudioBaseUrl.trim());
+
+      if (trimmedOpenRouter) {
+        localStorage.setItem('openrouter_api_key', trimmedOpenRouter);
+      } else {
+        localStorage.removeItem('openrouter_api_key');
       }
 
       if (userProfile && onProfileUpdated) {
@@ -150,7 +173,8 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
   };
 
   const isGeminiConfigured = Boolean(userGeminiKey.trim());
-  const isElevenConfigured = Boolean(userElevenLabsKey.trim());
+  const isVoiceStudioConfigured = Boolean(voiceStudioApiKey.trim());
+  const isOpenRouterConfigured = Boolean(openRouterApiKey.trim());
 
   const usagePercent = Math.min(
     100,

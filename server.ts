@@ -99,7 +99,7 @@ KEY APP FEATURES YOU ARE AN EXPERT IN:
    - Generates Amazon KDP-ready cover bundles.
 
 3. **Audiobook Synthesis Studio**:
-   - Converts manuscripts into high-quality spoken audiobooks using Gemini TTS voices (Kore, Puck, Fenrir, Zephyr, Charon) or ElevenLabs integration.
+   - Converts manuscripts into high-quality spoken audiobooks using Gemini TTS voices (Kore, Puck, Fenrir, Zephyr, Charon) or the local VoiceStudio TTS server.
 
 4. **Anti-AI Humanizer Studio**:
    - Analyzes AI detection scores and rewrites text with human burstiness, varied sentence lengths, and natural flow to pass AI detectors.

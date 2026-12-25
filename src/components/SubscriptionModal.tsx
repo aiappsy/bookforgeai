@@ -318,7 +318,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   </li>
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span><strong>Audiobook Synthesis</strong> & ElevenLabs integration</span>
+                    <span><strong>Audiobook Synthesis</strong> with VoiceStudio local TTS</span>
                   </li>
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-blue-600 shrink-0" />
