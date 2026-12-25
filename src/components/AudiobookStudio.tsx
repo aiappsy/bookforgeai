@@ -64,7 +64,7 @@ interface AudiobookStudioProps {
   customApiKey?: string;
 }
 
-const DEFAULT_ELEVENLABS_KEY = 'sk_716bc2b43a089a12f75c4a3be97c723e0aad0cbcd33cd90a';
+// No default/hardcoded TTS key. VoiceStudio is BYOK (local server key from localStorage).
 
 const AudioWaveformEqualizer: React.FC<{ isPlaying: boolean; color?: string }> = ({ isPlaying, color = "bg-indigo-600" }) => {
   if (!isPlaying) return null;
