@@ -30,10 +30,6 @@ function getAI(customApiKey?: string) {
   }
 
   if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
-    key = process.env.GEMINI_API_KEY;
-  }
-
-  if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
     console.error("Gemini API Key missing in BYOK mode.");
     throw new Error("Gemini API Key Missing (BYOK Mode). Please open User Settings -> Personal API Keys to enter your Google Gemini API key.");
   }

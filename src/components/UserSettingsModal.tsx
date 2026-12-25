@@ -55,7 +55,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
 
   // BYOK API Keys
   const [userGeminiKey, setUserGeminiKey] = useState(
-    localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || process.env.GEMINI_API_KEY || ''
+    localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || ''
   );
   const [voiceStudioApiKey, setVoiceStudioApiKey] = useState(
     localStorage.getItem('voicestudio_api_key') || ''
@@ -416,93 +416,22 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Step 2: ElevenLabs API Key (Optional) */}
-              <div className="bg-zinc-50 p-5 rounded-2xl border border-zinc-200 space-y-4">
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[11px] font-black flex items-center justify-center">
-                        2
-                      </span>
-                      <h4 className="text-sm font-extrabold text-zinc-900">
-                        ElevenLabs API Key <span className="text-zinc-400 font-normal">(Optional for Audiobooks)</span>
-                      </h4>
-                    </div>
-                    <p className="text-xs text-zinc-500 mt-1 pl-7">
-                      Used for converting manuscript chapters into voice audiobooks with natural AI voices.
-                    </p>
-                  </div>
-
-                  <span
-                    className={`text-[10px] font-extrabold px-3 py-1 rounded-full uppercase border shrink-0 ${
-                      isElevenConfigured
-                        ? 'bg-blue-100 text-blue-800 border-blue-300'
-                        : 'bg-zinc-100 text-zinc-600 border-zinc-200'
-                    }`}
-                  >
-                    {isElevenConfigured ? '✓ Voice Key Set' : 'Optional'}
-                  </span>
-                </div>
-
-                {/* Instructions Box for ElevenLabs Key */}
-                <div className="bg-white p-4 rounded-xl border border-zinc-200/80 space-y-2 text-xs text-zinc-700 pl-4 border-l-4 border-l-indigo-600">
-                  <div className="font-bold text-zinc-900 flex items-center gap-1.5">
-                    <HelpCircle className="w-4 h-4 text-indigo-600" />
-                    <span>How to get your ElevenLabs API Key:</span>
-                  </div>
-                  <ol className="list-decimal list-inside space-y-1.5 text-zinc-600 pl-1">
-                    <li>
-                      Visit ElevenLabs at{' '}
-                      <a
-                        href="https://elevenlabs.io/"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-bold text-indigo-600 hover:underline"
-                      >
-                        elevenlabs.io
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </li>
-                    <li>Log in or create a free/pro account.</li>
-                    <li>Click your Profile Avatar (bottom left or top right) and select <strong>"Profile & API Keys"</strong>.</li>
-                    <li>Copy your API key and paste it below.</li>
-                  </ol>
-
-                  <div className="pt-2">
-                    <a
-                      href="https://elevenlabs.io/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-2 px-3.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-extrabold rounded-lg text-xs border border-indigo-200 transition-colors cursor-pointer"
-                    >
-                      <span>Open ElevenLabs</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  </div>
-                </div>
-
-                {/* Input Field */}
-                <div className="space-y-2">
-                  <label className="block text-xs font-bold text-zinc-700">
-                    Paste ElevenLabs API Key:
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showElevenKey ? 'text' : 'password'}
-                      value={userElevenLabsKey}
-                      onChange={(e) => setUserElevenLabsKey(e.target.value)}
-                      placeholder="eleven_..."
-                      className="w-full px-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 pr-10"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowElevenKey(!showElevenKey)}
-                      className="absolute right-3 top-2.5 text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                    >
-                      {showElevenKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
+              {/* Step 2: VoiceStudio (optional) */}
+              <div className="bg-zinc-50 p-5 rounded-2xl border border-zinc-200 space-y-3">
+                <h4 className="text-sm font-extrabold text-zinc-900">
+                  VoiceStudio <span className="text-zinc-400 font-normal">(Optional for Audiobooks)</span>
+                </h4>
+                <label className="block text-xs font-bold text-zinc-700">
+                  Server URL
+                  <input type="text" value={voiceStudioBaseUrl} onChange={(e) => setVoiceStudioBaseUrl(e.target.value)} className="w-full px-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono" />
+                </label>
+                <label className="block text-xs font-bold text-zinc-700">
+                  API key
+                  <input type={showVoiceStudioKey ? 'text' : 'password'} value={voiceStudioApiKey} onChange={(e) => setVoiceStudioApiKey(e.target.value)} className="w-full px-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono" />
+                </label>
+                <button type="button" onClick={() => setShowVoiceStudioKey(!showVoiceStudioKey)} className="text-xs font-bold text-indigo-600">
+                  {showVoiceStudioKey ? 'Hide key' : 'Show key'}
+                </button>
               </div>
 
               {/* Submit Button */}

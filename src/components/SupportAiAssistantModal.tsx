@@ -1,3 +1,4 @@
+import { apiFetch } from '../services/apiFetch';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   MessageSquare,
@@ -89,7 +90,7 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
         text: m.text
       }));
 
-      const res = await fetch('/api/support/chat', {
+      const res = await apiFetch('/api/support/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

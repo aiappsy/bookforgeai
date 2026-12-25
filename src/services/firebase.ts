@@ -114,26 +114,6 @@ export const getUserProfile = async (uid: string): Promise<UserProfile | null> =
   return null;
 };
 
-export const updateUserPlan = async (uid: string, plan: 'free' | 'pro' | 'agency'): Promise<UserProfile> => {
-  const wordLimit = PLAN_LIMITS[plan].wordLimit;
-  const userRef = doc(db, 'users', uid, 'settings', 'config');
-  
-  const snap = await getDoc(userRef);
-  const existingProfile = snap.exists() && snap.data()?.profile ? snap.data().profile : {};
-
-  const updatedProfile: UserProfile = {
-    ...existingProfile,
-    uid,
-    plan,
-    subscriptionStatus: 'active',
-    monthlyAIWordLimit: wordLimit,
-    updatedAt: Date.now()
-  };
-
-  await setDoc(userRef, { profile: updatedProfile }, { merge: true });
-  return updatedProfile;
-};
-
 export const trackAIWordUsage = async (uid: string, wordCount: number) => {
   if (!uid || wordCount <= 0) return;
   try {

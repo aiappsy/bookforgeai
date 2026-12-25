@@ -103,7 +103,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
   // Studio State
   const [voiceStudioApiKey, setvoiceStudioApiKey] = useState<string>(() => {
-    return localStorage.getItem('voicestudio_api_key') || DEFAULT_VoiceStudio_KEY;
+    return localStorage.getItem('voicestudio_api_key') || '';
   });
   const [showKeyText, setShowKeyText] = useState<boolean>(false);
   const [VoiceStudioVoices, setVoiceStudioVoices] = useState<VoiceStudioVoice[]>(DEFAULT_VOICESTUDIO_VOICES);
@@ -302,15 +302,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
         const url = await synthesizeVoiceStudioTTS(
           seg.clean_spoken_text || seg.raw_text,
           assignedVoiceId,
-          voiceStudioApiKey,
-          {
-            modelId: ttsModel,
-            languageCode: ttsLanguage.split('-')[0],
-            stability: stability ?? 0.42,
-            similarityBoost: similarityBoost ?? 0.80,
-            style: style ?? 0.20,
-            useSpeakerBoost
-          }
+          voiceStudioApiKey
         );
         if (url) {
           audioCacheRef.current[nextIndex] = url;
@@ -465,15 +457,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           audioUrl = await synthesizeVoiceStudioTTS(
             seg.clean_spoken_text || seg.raw_text,
             assignedVoiceId,
-            voiceStudioApiKey,
-            {
-              modelId: ttsModel,
-              languageCode: ttsLanguage.split('-')[0],
-              stability: stability ?? 0.42,
-              similarityBoost: similarityBoost ?? 0.80,
-              style: style ?? 0.20,
-              useSpeakerBoost
-            }
+            voiceStudioApiKey
           );
           if (audioUrl) {
             audioCacheRef.current[index] = audioUrl;
@@ -1018,15 +1002,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
         const audioUrl = await synthesizeVoiceStudioTTS(
           segment.clean_spoken_text,
           assignedVoiceId,
-          voiceStudioApiKey,
-          {
-            modelId: ttsModel,
-            languageCode: ttsLanguage.split('-')[0],
-            stability,
-            similarityBoost,
-            style,
-            useSpeakerBoost
-          }
+          voiceStudioApiKey
         );
         if (audioUrl) {
           const newAudio = new Audio(audioUrl);
@@ -1158,15 +1134,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
         const audioUrl = await synthesizeVoiceStudioTTS(
           sampleText,
           voiceId,
-          voiceStudioApiKey,
-          {
-            modelId: ttsModel,
-            languageCode: ttsLanguage.split('-')[0],
-            stability,
-            similarityBoost,
-            style,
-            useSpeakerBoost
-          }
+          voiceStudioApiKey
         );
         if (audioUrl) {
           const newAudio = new Audio(audioUrl);
@@ -1262,13 +1230,13 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
     if (tryEleven) {
       try {
-        const urlA = await synthesizeVoiceStudioTTS(lineA, voiceA, voiceStudioApiKey, { modelId: ttsModel, languageCode: ttsLanguage.split('-')[0] });
+        const urlA = await synthesizeVoiceStudioTTS(lineA, voiceA, voiceStudioApiKey);
         if (urlA) {
           const audioA = new Audio(urlA);
           setAudioObject(audioA);
           audioA.play();
           audioA.onended = async () => {
-            const urlB = await synthesizeVoiceStudioTTS(lineB, voiceB, voiceStudioApiKey, { modelId: ttsModel, languageCode: ttsLanguage.split('-')[0] });
+            const urlB = await synthesizeVoiceStudioTTS(lineB, voiceB, voiceStudioApiKey);
             if (urlB) {
               const audioB = new Audio(urlB);
               setAudioObject(audioB);
@@ -1737,16 +1705,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
             >
               {showKeyText ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
             </button>
-            {voiceStudioApiKey !== DEFAULT_VoiceStudio_KEY && (
-              <button
-                type="button"
-                onClick={() => handleSaveElevenKey(DEFAULT_VoiceStudio_KEY)}
-                className="p-1 text-zinc-400 hover:text-indigo-600 rounded transition-colors"
-                title="Reset to default VoiceStudio API Key"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            )}
+            
           </div>
 
           <button

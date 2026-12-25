@@ -1,3 +1,5 @@
+import DOMPurify from 'dompurify';
+import { apiFetch } from './services/apiFetch';
 import React, { useState, useRef, useEffect, useMemo, ChangeEvent } from 'react';
 import { BookOpen, FileText, Image as ImageIcon, Headphones, Settings, CheckCircle2, Loader2, Download, PlayCircle, MessageSquare, Send, ChevronRight, ChevronLeft, PanelLeft, List, Key, X, UploadCloud, Library, Plus, Paperclip, User, Tag, Type, Sparkles, Link, Menu, Trash2, Save, Edit3, Sliders, Check, RotateCcw, RotateCw, History, SlidersHorizontal, Palette, Copy, Wand2, LifeBuoy, AlertTriangle, RefreshCw, Layers, Box, Eye, Book, Megaphone, Share2, Mail, Globe, Compass, ExternalLink, Calendar, Award, Search, HelpCircle, DollarSign, Square, ListTree, AlignLeft, Printer, TrendingUp, Brain, Bot, GripVertical, ChevronUp, ChevronDown } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -1296,6 +1298,24 @@ export default function App() {
   // Auth & SaaS Subscription State
   const [user, setUser] = useState<any>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+
+  // Returning from PayPal: ask the server to verify the subscription.
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get('subscription_id');
+    if (!id || !userProfile?.uid) return;
+    apiFetch('/api/paypal/verify-subscription', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscriptionId: id }),
+    })
+      .then(async (res) => {
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.error);
+        setUserProfile(body.profile);
+        window.history.replaceState({}, '', window.location.pathname);
+      })
+      .catch((e) => alert(`Could not confirm your subscription: ${e.message}. Reload to retry.`));
+  }, [userProfile?.uid]);
   const [authChecking, setAuthChecking] = useState(true);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
@@ -1536,7 +1556,7 @@ export default function App() {
     setTimeout(() => setHistoryNotice(null), 3000);
   };
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [customApiKey, setCustomApiKey] = useState(() => localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || process.env.GEMINI_API_KEY || '');
+  const [customApiKey, setCustomApiKey] = useState(() => localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || '');
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyModalMessage, setApiKeyModalMessage] = useState<string | null>(null);
 
@@ -1572,9 +1592,8 @@ export default function App() {
     alert(`${defaultContextMsg}: ${rawMsg}`);
   };
   const [categoryPrompts, setCategoryPrompts] = useState<Record<Category, string>>(DEFAULT_CATEGORY_PROMPTS);
-  const DEFAULT_ELEVENLABS_KEY = 'sk_716bc2b43a089a12f75c4a3be97c723e0aad0cbcd33cd90a';
   const [elevenLabsApiKey, setElevenLabsApiKey] = useState<string>(() => {
-    return localStorage.getItem('elevenlabs_api_key') || DEFAULT_ELEVENLABS_KEY;
+    return localStorage.getItem('elevenlabs_api_key') || '';
   });
   const [descViewTab, setDescViewTab] = useState<'formatted' | 'html'>('formatted');
   const [showCoverTextOverlay, setShowCoverTextOverlay] = useState<boolean>(true);
@@ -2271,7 +2290,7 @@ export default function App() {
         setGeneratingStep('Fetching URLs...');
         for (const url of urls) {
           try {
-            const res = await fetch('/api/fetch-url', {
+            const res = await apiFetch('/api/fetch-url', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ url })
@@ -7289,7 +7308,7 @@ export default function App() {
                             <div 
                               className="p-4 bg-zinc-50 text-zinc-800 rounded-xl text-xs max-h-52 overflow-y-auto leading-relaxed border border-zinc-200 shadow-2xs space-y-2 font-sans"
                               dangerouslySetInnerHTML={{ 
-                                __html: bookDetails.description || assets.metadata?.description_html || '<p className="text-zinc-400 italic">Write or generate a book description in Book Details or Auto-Generate All Assets.</p>' 
+                                __html: DOMPurify.sanitize(bookDetails.description || assets.metadata?.description_html || '<p className="text-zinc-400 italic">Write or generate a book description in Book Details or Auto-Generate All Assets.</p>') 
                               }}
                             />
                           ) : (
@@ -9165,18 +9184,7 @@ export default function App() {
                       <label className="block text-xs font-bold text-zinc-800 flex items-center gap-1.5">
                         <Headphones className="w-3.5 h-3.5 text-purple-600" /> ElevenLabs Voice Synthesis API Key
                       </label>
-                      {elevenLabsApiKey !== DEFAULT_ELEVENLABS_KEY && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setElevenLabsApiKey(DEFAULT_ELEVENLABS_KEY);
-                            localStorage.setItem('elevenlabs_api_key', DEFAULT_ELEVENLABS_KEY);
-                          }}
-                          className="text-[11px] font-bold text-indigo-600 hover:text-indigo-700 hover:underline uppercase tracking-tight"
-                        >
-                          Reset to Initial Key
-                        </button>
-                      )}
+                      
                     </div>
 
                     <input
