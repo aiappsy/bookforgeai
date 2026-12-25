@@ -9195,7 +9195,7 @@ export default function App() {
                         setElevenLabsApiKey(val);
                         localStorage.setItem('elevenlabs_api_key', val);
                       }}
-                      placeholder="e.g. sk_716bc2b43a089a12f75c..."
+                      placeholder="e.g. sk_xxxxxxxxxxxxxxxxxxxx"
                       className="w-full bg-white border border-zinc-200 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 font-mono text-zinc-800 shadow-2xs"
                     />
 
