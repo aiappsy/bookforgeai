@@ -47,13 +47,13 @@ import {
   BackgroundSoundscapeItem
 } from '../services/geminiService';
 import {
-  fetchElevenLabsVoices,
-  synthesizeElevenLabsTTS,
-  DEFAULT_ELEVENLABS_VOICES,
-  ElevenLabsVoice,
+  fetchVoiceStudioVoices,
+  synthesizeVoiceStudioTTS,
+  DEFAULT_VOICESTUDIO_VOICES,
+  VoiceStudioVoice,
   getVoiceGender,
   sanitizeTextForTTS
-} from '../services/elevenlabsService';
+} from '../services/voiceStudioService';
 
 interface AudiobookStudioProps {
   bookDetails: any;
@@ -102,17 +102,17 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   const activeChapter = chapters.find(c => c.id === selectedChapterId) || chapters[0];
 
   // Studio State
-  const [elevenLabsApiKey, setElevenLabsApiKey] = useState<string>(() => {
-    return localStorage.getItem('elevenlabs_api_key') || DEFAULT_ELEVENLABS_KEY;
+  const [voiceStudioApiKey, setvoiceStudioApiKey] = useState<string>(() => {
+    return localStorage.getItem('voicestudio_api_key') || DEFAULT_VoiceStudio_KEY;
   });
   const [showKeyText, setShowKeyText] = useState<boolean>(false);
-  const [elevenLabsVoices, setElevenLabsVoices] = useState<ElevenLabsVoice[]>(DEFAULT_ELEVENLABS_VOICES);
+  const [VoiceStudioVoices, setVoiceStudioVoices] = useState<VoiceStudioVoice[]>(DEFAULT_VOICESTUDIO_VOICES);
   const [isLoadingVoices, setIsLoadingVoices] = useState<boolean>(false);
 
   // Audio Engine & Fine-Tuning Settings
-  const [speechEnginePreference, setSpeechEnginePreference] = useState<'elevenlabs' | 'browser'>('elevenlabs');
+  const [speechEnginePreference, setSpeechEnginePreference] = useState<'voicestudio' | 'browser'>('voicestudio');
   const [ttsLanguage, setTtsLanguage] = useState<string>('en-US');
-  const [elevenLabsModel, setElevenLabsModel] = useState<string>('eleven_multilingual_v2');
+  const [ttsModel, setttsModel] = useState<string>('tts-1');
   const [stability, setStability] = useState<number>(0.5);
   const [similarityBoost, setSimilarityBoost] = useState<number>(0.75);
   const [style, setStyle] = useState<number>(0.3);
@@ -293,18 +293,18 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     });
 
     const charIndex = scriptData.character_roster.findIndex(c => c.character_id === charMeta?.character_id) ?? 0;
-    const voicesList = elevenLabsVoices.length > 0 ? elevenLabsVoices : DEFAULT_ELEVENLABS_VOICES;
+    const voicesList = VoiceStudioVoices.length > 0 ? VoiceStudioVoices : DEFAULT_VOICESTUDIO_VOICES;
     const fallbackIdx = Math.max(0, charIndex) % voicesList.length;
-    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_ELEVENLABS_VOICES[0].voice_id;
+    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_VOICESTUDIO_VOICES[0].voice_id;
 
-    if (speechEnginePreference === 'elevenlabs' && elevenLabsApiKey && elevenLabsApiKey.trim()) {
+    if (speechEnginePreference === 'voicestudio' && voiceStudioApiKey && voiceStudioApiKey.trim()) {
       try {
-        const url = await synthesizeElevenLabsTTS(
+        const url = await synthesizeVoiceStudioTTS(
           seg.clean_spoken_text || seg.raw_text,
           assignedVoiceId,
-          elevenLabsApiKey,
+          voiceStudioApiKey,
           {
-            modelId: elevenLabsModel,
+            modelId: ttsModel,
             languageCode: ttsLanguage.split('-')[0],
             stability: stability ?? 0.42,
             similarityBoost: similarityBoost ?? 0.80,
@@ -420,11 +420,11 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     });
 
     const charIndex = data.character_roster.findIndex(c => c.character_id === charMeta?.character_id) ?? 0;
-    const voicesList = elevenLabsVoices.length > 0 ? elevenLabsVoices : DEFAULT_ELEVENLABS_VOICES;
+    const voicesList = VoiceStudioVoices.length > 0 ? VoiceStudioVoices : DEFAULT_VOICESTUDIO_VOICES;
     const fallbackIdx = Math.max(0, charIndex) % voicesList.length;
-    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_ELEVENLABS_VOICES[0].voice_id;
+    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_VOICESTUDIO_VOICES[0].voice_id;
 
-    const tryEleven = speechEnginePreference === 'elevenlabs' && elevenLabsApiKey && elevenLabsApiKey.trim();
+    const tryEleven = speechEnginePreference === 'voicestudio' && voiceStudioApiKey && voiceStudioApiKey.trim();
 
     // Check if current speaker is an Airport Announcer / PA System / Intercom role
     const isAnnouncerRole = isAirportAnnouncerSpeaker(seg.speaker_id, seg.speaker_name, seg.delivery_emotion);
@@ -462,12 +462,12 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
       try {
         let audioUrl = audioCacheRef.current[index];
         if (!audioUrl) {
-          audioUrl = await synthesizeElevenLabsTTS(
+          audioUrl = await synthesizeVoiceStudioTTS(
             seg.clean_spoken_text || seg.raw_text,
             assignedVoiceId,
-            elevenLabsApiKey,
+            voiceStudioApiKey,
             {
-              modelId: elevenLabsModel,
+              modelId: ttsModel,
               languageCode: ttsLanguage.split('-')[0],
               stability: stability ?? 0.42,
               similarityBoost: similarityBoost ?? 0.80,
@@ -503,7 +503,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           return;
         }
       } catch (err: any) {
-        console.warn("ElevenLabs full chapter segment error, using web speech fallback:", err);
+        console.warn("VoiceStudio full chapter segment error, using web speech fallback:", err);
       }
     }
 
@@ -654,7 +654,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           textToUse,
           customApiKey
         );
-        const processedRoster = ensureAllScriptSpeakersInRoster(result.audiobook_script, result.character_roster, elevenLabsVoices);
+        const processedRoster = ensureAllScriptSpeakersInRoster(result.audiobook_script, result.character_roster, VoiceStudioVoices);
         const mergedResult = mergeMicroSegmentsForFluency({
           ...result,
           character_roster: processedRoster
@@ -701,26 +701,26 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   const [newLexPhonetic, setNewLexPhonetic] = useState('');
   const [newLexNotes, setNewLexNotes] = useState('');
 
-  // Fetch ElevenLabs voices on mount or when API key changes
+  // Fetch VoiceStudio voices on mount or when API key changes
   useEffect(() => {
     handleRefreshVoices();
-  }, [elevenLabsApiKey]);
+  }, [voiceStudioApiKey]);
 
   const handleRefreshVoices = async () => {
     setIsLoadingVoices(true);
     try {
-      const voices = await fetchElevenLabsVoices(elevenLabsApiKey);
-      setElevenLabsVoices(voices);
+      const voices = await fetchVoiceStudioVoices(voiceStudioApiKey);
+      setVoiceStudioVoices(voices);
     } catch (e) {
-      console.warn("Could not fetch ElevenLabs voices:", e);
+      console.warn("Could not fetch VoiceStudio voices:", e);
     } finally {
       setIsLoadingVoices(false);
     }
   };
 
   const handleSaveElevenKey = (val: string) => {
-    setElevenLabsApiKey(val);
-    localStorage.setItem('elevenlabs_api_key', val);
+    setvoiceStudioApiKey(val);
+    localStorage.setItem('voicestudio_api_key', val);
   };
 
   // Convert Manuscript to Structured Audiobook JSON
@@ -739,7 +739,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
         customApiKey
       );
       // Auto-detect any extra script speakers and assign distinct male/female voices for every character
-      const processedRoster = ensureAllScriptSpeakersInRoster(result.audiobook_script, result.character_roster, elevenLabsVoices);
+      const processedRoster = ensureAllScriptSpeakersInRoster(result.audiobook_script, result.character_roster, VoiceStudioVoices);
       setConversionData({
         ...result,
         character_roster: processedRoster
@@ -780,9 +780,9 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   // Helper: Assign Unique & Distinct Voices to Character Roster (Male voices -> Male characters, Female voices -> Female characters)
   const assignUniqueVoicesToRoster = (
     roster: CharacterRosterItem[],
-    availableVoices: ElevenLabsVoice[]
+    availableVoices: VoiceStudioVoice[]
   ): CharacterRosterItem[] => {
-    const voicesList = availableVoices.length > 0 ? availableVoices : DEFAULT_ELEVENLABS_VOICES;
+    const voicesList = availableVoices.length > 0 ? availableVoices : DEFAULT_VOICESTUDIO_VOICES;
 
     const femaleVoices = voicesList.filter(v => getVoiceGender(v) === 'female');
     const maleVoices = voicesList.filter(v => getVoiceGender(v) === 'male');
@@ -811,7 +811,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
       }
 
       // 2. Target pool by gender
-      let targetPool: ElevenLabsVoice[] = [];
+      let targetPool: VoiceStudioVoice[] = [];
       if (validGender === 'female') {
         targetPool = femaleVoices.length > 0 ? femaleVoices : voicesList;
       } else if (validGender === 'male') {
@@ -821,7 +821,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
       }
 
       // 3. Try suggested voice first if available in target pool and unused
-      const suggested = (char.suggested_elevenlabs_voice || '').toLowerCase().trim();
+      const suggested = (char.suggested_voice || '').toLowerCase().trim();
       let match = targetPool.find(v =>
         !usedVoiceIds.has(v.voice_id) &&
         suggested.length > 0 &&
@@ -870,7 +870,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   const ensureAllScriptSpeakersInRoster = (
     script: AudiobookScriptSegment[],
     roster: CharacterRosterItem[],
-    availableVoices: ElevenLabsVoice[]
+    availableVoices: VoiceStudioVoice[]
   ): CharacterRosterItem[] => {
     const updatedRoster = [...roster];
     const existingIds = new Set(updatedRoster.map(c => (c.character_id || '').toLowerCase().trim()));
@@ -901,7 +901,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           age_group: 'adult',
           vocal_tone: 'Distinct character dialogue',
           recommended_accent: 'American',
-          suggested_elevenlabs_voice: inferredGender === 'female' ? 'Rachel' : 'Antoni',
+          suggested_voice: inferredGender === 'female' ? 'Rachel' : 'Antoni',
           assigned_voice_id: ''
         };
         updatedRoster.push(newChar);
@@ -919,7 +919,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
     setConversionData(prev => {
       if (!prev) return prev;
-      const voicesList = elevenLabsVoices.length > 0 ? elevenLabsVoices : DEFAULT_ELEVENLABS_VOICES;
+      const voicesList = VoiceStudioVoices.length > 0 ? VoiceStudioVoices : DEFAULT_VOICESTUDIO_VOICES;
       
       const targetPool = voicesList.filter(v =>
         newGender === 'female'
@@ -962,7 +962,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     });
   };
 
-  // Audio Line Preview (ElevenLabs or Web Speech API)
+  // Audio Line Preview (VoiceStudio or Web Speech API)
   const handlePlaySegment = async (segment: AudiobookScriptSegment) => {
     setTtsNotice(null);
 
@@ -1001,11 +1001,11 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     });
 
     const charIndex = conversionData?.character_roster.findIndex(c => c.character_id === charMeta?.character_id) ?? 0;
-    const voicesList = elevenLabsVoices.length > 0 ? elevenLabsVoices : DEFAULT_ELEVENLABS_VOICES;
+    const voicesList = VoiceStudioVoices.length > 0 ? VoiceStudioVoices : DEFAULT_VOICESTUDIO_VOICES;
     const fallbackIdx = Math.max(0, charIndex) % voicesList.length;
-    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_ELEVENLABS_VOICES[0].voice_id;
+    const assignedVoiceId = charMeta?.assigned_voice_id || voicesList[fallbackIdx]?.voice_id || DEFAULT_VOICESTUDIO_VOICES[0].voice_id;
 
-    const tryEleven = speechEnginePreference === 'elevenlabs' && elevenLabsApiKey && elevenLabsApiKey.trim();
+    const tryEleven = speechEnginePreference === 'voicestudio' && voiceStudioApiKey && voiceStudioApiKey.trim();
 
     // Check if current speaker is an Airport Announcer / PA System / Intercom role
     const isAnnouncerRole = isAirportAnnouncerSpeaker(segment.speaker_id, segment.speaker_name, segment.delivery_emotion);
@@ -1015,12 +1015,12 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
     if (tryEleven) {
       try {
-        const audioUrl = await synthesizeElevenLabsTTS(
+        const audioUrl = await synthesizeVoiceStudioTTS(
           segment.clean_spoken_text,
           assignedVoiceId,
-          elevenLabsApiKey,
+          voiceStudioApiKey,
           {
-            modelId: elevenLabsModel,
+            modelId: ttsModel,
             languageCode: ttsLanguage.split('-')[0],
             stability,
             similarityBoost,
@@ -1039,10 +1039,10 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           return;
         }
       } catch (err: any) {
-        console.warn("ElevenLabs TTS error, falling back to Web Speech API:", err);
+        console.warn("VoiceStudio TTS error, falling back to Web Speech API:", err);
         setTtsNotice({
           type: 'error',
-          message: `ElevenLabs API call failed (${err.message || 'Error'}). Fallback played via Browser Speech Engine.`
+          message: `VoiceStudio API call failed (${err.message || 'Error'}). Fallback played via Browser Speech Engine.`
         });
       }
     }
@@ -1120,7 +1120,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   const handleAutoMatchVoices = () => {
     if (!conversionData) return;
     
-    const updatedRoster = assignUniqueVoicesToRoster(conversionData.character_roster, elevenLabsVoices);
+    const updatedRoster = assignUniqueVoicesToRoster(conversionData.character_roster, VoiceStudioVoices);
     setConversionData(prev => prev ? { ...prev, character_roster: updatedRoster } : prev);
     
     setTtsNotice({
@@ -1151,16 +1151,16 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     window.speechSynthesis?.cancel();
     setPlayingSegmentId(tempSegId);
 
-    const tryEleven = speechEnginePreference === 'elevenlabs' && elevenLabsApiKey && elevenLabsApiKey.trim();
+    const tryEleven = speechEnginePreference === 'voicestudio' && voiceStudioApiKey && voiceStudioApiKey.trim();
 
     if (tryEleven) {
       try {
-        const audioUrl = await synthesizeElevenLabsTTS(
+        const audioUrl = await synthesizeVoiceStudioTTS(
           sampleText,
           voiceId,
-          elevenLabsApiKey,
+          voiceStudioApiKey,
           {
-            modelId: elevenLabsModel,
+            modelId: ttsModel,
             languageCode: ttsLanguage.split('-')[0],
             stability,
             similarityBoost,
@@ -1179,10 +1179,10 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           return;
         }
       } catch (err: any) {
-        console.warn("ElevenLabs audition error:", err);
+        console.warn("VoiceStudio audition error:", err);
         setTtsNotice({
           type: 'error',
-          message: `ElevenLabs audition error (${err.message || 'Error'}). Fallback played via Browser Speech.`
+          message: `VoiceStudio audition error (${err.message || 'Error'}). Fallback played via Browser Speech.`
         });
       }
     }
@@ -1255,20 +1255,20 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
     const lineA = `Chapter One. ${charA.name} spoke calmly as the room grew quiet.`;
     const lineB = `And ${charB.name} replied immediately with a distinct voice tone and personality.`;
 
-    const voiceA = charA.assigned_voice_id || elevenLabsVoices[0]?.voice_id || '21m00Tcm4TlvDq8ikWAM';
-    const voiceB = charB.assigned_voice_id || elevenLabsVoices[1]?.voice_id || 'AZnzlk1XvdvUeBnXmlld';
+    const voiceA = charA.assigned_voice_id || VoiceStudioVoices[0]?.voice_id || '21m00Tcm4TlvDq8ikWAM';
+    const voiceB = charB.assigned_voice_id || VoiceStudioVoices[1]?.voice_id || 'AZnzlk1XvdvUeBnXmlld';
 
-    const tryEleven = speechEnginePreference === 'elevenlabs' && elevenLabsApiKey && elevenLabsApiKey.trim();
+    const tryEleven = speechEnginePreference === 'voicestudio' && voiceStudioApiKey && voiceStudioApiKey.trim();
 
     if (tryEleven) {
       try {
-        const urlA = await synthesizeElevenLabsTTS(lineA, voiceA, elevenLabsApiKey, { modelId: elevenLabsModel, languageCode: ttsLanguage.split('-')[0] });
+        const urlA = await synthesizeVoiceStudioTTS(lineA, voiceA, voiceStudioApiKey, { modelId: ttsModel, languageCode: ttsLanguage.split('-')[0] });
         if (urlA) {
           const audioA = new Audio(urlA);
           setAudioObject(audioA);
           audioA.play();
           audioA.onended = async () => {
-            const urlB = await synthesizeElevenLabsTTS(lineB, voiceB, elevenLabsApiKey, { modelId: elevenLabsModel, languageCode: ttsLanguage.split('-')[0] });
+            const urlB = await synthesizeVoiceStudioTTS(lineB, voiceB, voiceStudioApiKey, { modelId: ttsModel, languageCode: ttsLanguage.split('-')[0] });
             if (urlB) {
               const audioB = new Audio(urlB);
               setAudioObject(audioB);
@@ -1311,16 +1311,16 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
   const handleAddCustomVoiceId = (voiceId: string, voiceName?: string) => {
     if (!voiceId || !voiceId.trim()) return;
     const id = voiceId.trim();
-    const exists = elevenLabsVoices.some(v => v.voice_id === id);
+    const exists = VoiceStudioVoices.some(v => v.voice_id === id);
     if (!exists) {
-      const newVoice: ElevenLabsVoice = {
+      const newVoice: VoiceStudioVoice = {
         voice_id: id,
         name: voiceName?.trim() || `Custom Voice (${id.substring(0, 6)}...)`,
         category: 'custom',
-        description: 'User-added custom ElevenLabs Voice ID',
+        description: 'User-added custom VoiceStudio Voice ID',
         labels: { gender: 'custom', accent: 'custom' }
       };
-      setElevenLabsVoices(prev => [newVoice, ...prev]);
+      setVoiceStudioVoices(prev => [newVoice, ...prev]);
       setTtsNotice({
         type: 'success',
         message: `Added custom voice "${newVoice.name}" to your voice library!`
@@ -1342,8 +1342,8 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
       age_group: 'adult',
       vocal_tone: 'Expressive and clear dialogue tone',
       recommended_accent: 'American',
-      suggested_elevenlabs_voice: 'Antoni',
-      assigned_voice_id: elevenLabsVoices[0]?.voice_id || '21m00Tcm4TlvDq8ikWAM'
+      suggested_voice: 'Antoni',
+      assigned_voice_id: VoiceStudioVoices[0]?.voice_id || '21m00Tcm4TlvDq8ikWAM'
     };
     
     setConversionData({
@@ -1400,13 +1400,13 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="space-y-2 max-w-2xl">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 text-xs font-bold tracking-wide uppercase">
-              <Headphones className="w-3.5 h-3.5 text-indigo-400" /> ElevenLabs AI Audiobook Production Studio
+              <Headphones className="w-3.5 h-3.5 text-indigo-400" /> VoiceStudio AI Audiobook Production Studio
             </div>
             <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
               AI Voice Director & Script Conversion Engine
             </h2>
             <p className="text-indigo-100 text-xs sm:text-sm leading-relaxed">
-              Automatically convert manuscript chapters into production-ready ElevenLabs audio scripts complete with sanitized spoken numbers, character voice rosters, emotion delivery tags, millisecond pause timing, and SSML phoneme dictionaries.
+              Automatically convert manuscript chapters into production-ready VoiceStudio audio scripts complete with sanitized spoken numbers, character voice rosters, emotion delivery tags, millisecond pause timing, and SSML phoneme dictionaries.
             </p>
           </div>
 
@@ -1516,14 +1516,14 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
               <span className="text-xs font-bold text-indigo-200">Audio Engine:</span>
               <div className="flex items-center gap-1 bg-black/40 p-1 rounded-xl border border-white/10">
                 <button
-                  onClick={() => setSpeechEnginePreference('elevenlabs')}
+                  onClick={() => setSpeechEnginePreference('voicestudio')}
                   className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    speechEnginePreference === 'elevenlabs'
+                    speechEnginePreference === 'voicestudio'
                       ? 'bg-indigo-600 text-white shadow-sm'
                       : 'text-zinc-400 hover:text-white'
                   }`}
                 >
-                  ElevenLabs Multi-Voice AI
+                  VoiceStudio Multi-Voice AI
                 </button>
                 <button
                   onClick={() => setSpeechEnginePreference('browser')}
@@ -1602,8 +1602,8 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           <div className="text-xs text-indigo-300 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
             <span>
-              {speechEnginePreference === 'elevenlabs'
-                ? `ElevenLabs Key Ready (${elevenLabsVoices.length} Voices)`
+              {speechEnginePreference === 'voicestudio'
+                ? `VoiceStudio Key Ready (${VoiceStudioVoices.length} Voices)`
                 : 'Using System Voices'}
             </span>
           </div>
@@ -1718,15 +1718,15 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
           </div>
         </div>
 
-        {/* Right: ElevenLabs Key Input & Voice Sync Status */}
+        {/* Right: VoiceStudio Key Input & Voice Sync Status */}
         <div className="flex items-center gap-2 bg-indigo-50/80 border border-indigo-100 p-2 rounded-xl flex-wrap sm:flex-nowrap">
           <div className="flex items-center gap-1.5 bg-white border border-zinc-200 rounded-lg px-2.5 py-1 text-xs shadow-2xs">
             <Key className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
             <input
               type={showKeyText ? "text" : "password"}
-              value={elevenLabsApiKey}
+              value={voiceStudioApiKey}
               onChange={(e) => handleSaveElevenKey(e.target.value)}
-              placeholder="ElevenLabs API Key..."
+              placeholder="VoiceStudio API Key..."
               className="bg-transparent text-xs text-zinc-800 focus:outline-none w-44 sm:w-56 font-mono"
             />
             <button
@@ -1737,12 +1737,12 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
             >
               {showKeyText ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
             </button>
-            {elevenLabsApiKey !== DEFAULT_ELEVENLABS_KEY && (
+            {voiceStudioApiKey !== DEFAULT_VoiceStudio_KEY && (
               <button
                 type="button"
-                onClick={() => handleSaveElevenKey(DEFAULT_ELEVENLABS_KEY)}
+                onClick={() => handleSaveElevenKey(DEFAULT_VoiceStudio_KEY)}
                 className="p-1 text-zinc-400 hover:text-indigo-600 rounded transition-colors"
-                title="Reset to default ElevenLabs API Key"
+                title="Reset to default VoiceStudio API Key"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -1753,14 +1753,14 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
             onClick={handleRefreshVoices}
             disabled={isLoadingVoices}
             className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 disabled:opacity-50 shadow-2xs"
-            title="Fetch custom voice clones from ElevenLabs account"
+            title="Fetch custom voice clones from VoiceStudio account"
           >
             {isLoadingVoices ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
             <span className="hidden sm:inline">Sync Voices</span>
           </button>
 
           <span className="text-[10px] font-bold text-indigo-900 bg-indigo-100/80 px-2 py-1 rounded border border-indigo-200 shrink-0">
-            {elevenLabsVoices.length} Voices Ready
+            {VoiceStudioVoices.length} Voices Ready
           </span>
         </div>
       </div>
@@ -1839,7 +1839,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
               }`}
             >
               <Download className="w-4 h-4 text-amber-600" />
-              Export & ElevenLabs API Tools
+              Export & VoiceStudio API Tools
             </button>
           </div>
 
@@ -2081,7 +2081,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                             voiceGenderFilter === 'all' ? 'bg-indigo-600 text-white' : 'text-zinc-600 hover:text-zinc-900'
                           }`}
                         >
-                          All ({elevenLabsVoices.length} Voices)
+                          All ({VoiceStudioVoices.length} Voices)
                         </button>
                         <button
                           onClick={() => setVoiceGenderFilter('male')}
@@ -2122,16 +2122,16 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                     <div className="text-xs text-zinc-500 font-medium flex items-center gap-2">
                       <span>Engine: <strong className="text-indigo-700 uppercase">{speechEnginePreference}</strong></span>
                       <span>•</span>
-                      <span className="text-emerald-700 font-bold">{elevenLabsApiKey ? '30+ Studio Voices Active' : 'Browser Fallback'}</span>
+                      <span className="text-emerald-700 font-bold">{voiceStudioApiKey ? '30+ Studio Voices Active' : 'Browser Fallback'}</span>
                     </div>
                   </div>
 
-                  {/* Inline Quick Add Custom ElevenLabs Voice ID */}
+                  {/* Inline Quick Add Custom VoiceStudio Voice ID */}
                   <div className="pt-2 border-t border-zinc-200/80 flex flex-col sm:flex-row items-center gap-2">
-                    <span className="text-[11px] font-bold text-zinc-600 shrink-0">Paste Any ElevenLabs Voice ID:</span>
+                    <span className="text-[11px] font-bold text-zinc-600 shrink-0">Paste Any VoiceStudio Voice ID:</span>
                     <input
                       type="text"
-                      placeholder="Paste ElevenLabs Voice ID (e.g. 21m00Tcm4TlvDq8ikWAM)"
+                      placeholder="Paste VoiceStudio Voice ID (e.g. 21m00Tcm4TlvDq8ikWAM)"
                       value={customVoiceInput}
                       onChange={(e) => setCustomVoiceInput(e.target.value)}
                       className="w-full sm:w-72 bg-white px-3 py-1 border border-zinc-300 rounded-lg text-xs font-mono text-zinc-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
@@ -2155,18 +2155,18 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {conversionData.character_roster.map((char) => {
                     const isNarrator = char.character_id === 'narrator' || char.name.toLowerCase().includes('narrator');
-                    const assignedVoice = elevenLabsVoices.find(v => v.voice_id === char.assigned_voice_id) || elevenLabsVoices[0];
+                    const assignedVoice = VoiceStudioVoices.find(v => v.voice_id === char.assigned_voice_id) || VoiceStudioVoices[0];
                     const isAuditioning = playingSegmentId === `audition-${char.character_id}`;
 
                     // Filter voices dropdown options
-                    const femaleVoices = elevenLabsVoices.filter(v => getVoiceGender(v) === 'female');
-                    const maleVoices = elevenLabsVoices.filter(v => getVoiceGender(v) === 'male');
-                    const otherVoices = elevenLabsVoices.filter(v => getVoiceGender(v) === 'neutral');
+                    const femaleVoices = VoiceStudioVoices.filter(v => getVoiceGender(v) === 'female');
+                    const maleVoices = VoiceStudioVoices.filter(v => getVoiceGender(v) === 'male');
+                    const otherVoices = VoiceStudioVoices.filter(v => getVoiceGender(v) === 'neutral');
 
                     // Find match voice for suggested match button
-                    const suggestedVoice = elevenLabsVoices.find(
-                      v => v.name.toLowerCase() === char.suggested_elevenlabs_voice?.toLowerCase() ||
-                           v.name.toLowerCase().includes(char.suggested_elevenlabs_voice?.toLowerCase() || '')
+                    const suggestedVoice = VoiceStudioVoices.find(
+                      v => v.name.toLowerCase() === char.suggested_voice?.toLowerCase() ||
+                           v.name.toLowerCase().includes(char.suggested_voice?.toLowerCase() || '')
                     );
 
                     const currentCharGender = (char.gender || 'male').toLowerCase();
@@ -2283,7 +2283,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                           <p><strong className="text-zinc-800">Accent:</strong> {char.recommended_accent}</p>
                           
                           <div className="flex items-center justify-between pt-1 border-t border-zinc-200/60 mt-1">
-                            <span className="text-zinc-800 font-semibold">AI Suggested Voice: <strong className="text-indigo-700">{char.suggested_elevenlabs_voice}</strong></span>
+                            <span className="text-zinc-800 font-semibold">AI Suggested Voice: <strong className="text-indigo-700">{char.suggested_voice}</strong></span>
                             {suggestedVoice && char.assigned_voice_id !== suggestedVoice.voice_id && (
                               <button
                                 onClick={() => handleAssignVoice(char.character_id, suggestedVoice.voice_id)}
@@ -2299,7 +2299,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                         <div className="space-y-2 pt-1">
                           <div className="flex items-center justify-between">
                             <label className="text-[10px] font-extrabold text-zinc-500 uppercase tracking-wider block">
-                              Assigned Voiceover Talent ({elevenLabsVoices.length} Available):
+                              Assigned Voiceover Talent ({VoiceStudioVoices.length} Available):
                             </label>
 
                             <button
@@ -2415,7 +2415,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                         SSML Phonetic Dictionary & Lexicon ({conversionData.pronunciation_lexicon.length} Terms)
                       </h4>
                       <p className="text-xs text-emerald-800">
-                        Ensures consistent ElevenLabs pronunciation across fantasy names, fictional locations, and complex technical terminology.
+                        Ensures consistent VoiceStudio pronunciation across fantasy names, fictional locations, and complex technical terminology.
                       </p>
                     </div>
                   </div>
@@ -2500,7 +2500,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                         Atmospheric Scene Soundscapes & Music ({conversionData.background_soundscapes.length} Scenes)
                       </h4>
                       <p className="text-xs text-pink-800">
-                        Recommended ambient music and sound effects to layer behind ElevenLabs narration during audio mastering.
+                        Recommended ambient music and sound effects to layer behind VoiceStudio narration during audio mastering.
                       </p>
                     </div>
                   </div>
@@ -2539,7 +2539,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                     <SlidersHorizontal className="w-5 h-5 text-purple-300" /> Speech Engine & Voice Synthesis Settings
                   </h3>
                   <p className="text-xs text-indigo-200 leading-relaxed max-w-2xl">
-                    Configure ElevenLabs model options, explicit language target codes, voice stability sliders, or select native browser voice models for auditioning.
+                    Configure VoiceStudio model options, explicit language target codes, voice stability sliders, or select native browser voice models for auditioning.
                   </p>
                 </div>
 
@@ -2557,14 +2557,14 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                       <div className="grid grid-cols-2 gap-3">
                         <button
                           type="button"
-                          onClick={() => setSpeechEnginePreference('elevenlabs')}
+                          onClick={() => setSpeechEnginePreference('voicestudio')}
                           className={`p-3.5 rounded-xl border text-xs font-bold transition-all text-left flex items-center gap-2.5 cursor-pointer ${
-                            speechEnginePreference === 'elevenlabs'
+                            speechEnginePreference === 'voicestudio'
                               ? 'bg-indigo-50 border-indigo-500 text-indigo-950 ring-2 ring-indigo-200 shadow-2xs'
                               : 'bg-zinc-50 border-zinc-200 text-zinc-600 hover:bg-zinc-100'
                           }`}
                         >
-                          <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" /> ElevenLabs Cloud AI
+                          <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" /> VoiceStudio Cloud AI
                         </button>
                         <button
                           type="button"
@@ -2604,23 +2604,23 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                   </div>
                 </div>
 
-                {/* Section 2: ElevenLabs Fine-Tuning */}
+                {/* Section 2: VoiceStudio Fine-Tuning */}
                 <div className="bg-white p-6 rounded-2xl border border-zinc-200 shadow-2xs space-y-5">
                   <h4 className="text-xs font-extrabold uppercase tracking-wider text-indigo-700 flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4" /> ElevenLabs AI Voice Model & Fine-Tuning
+                    <Sparkles className="w-4 h-4" /> VoiceStudio AI Voice Model & Fine-Tuning
                   </h4>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div>
                       <label className="block text-xs font-bold text-zinc-800 mb-2">
-                        ElevenLabs Model
+                        VoiceStudio Model
                       </label>
                       <select
-                        value={elevenLabsModel}
-                        onChange={(e) => setElevenLabsModel(e.target.value)}
+                        value={ttsModel}
+                        onChange={(e) => setttsModel(e.target.value)}
                         className="w-full bg-zinc-50 border border-zinc-200 rounded-xl px-3.5 py-2.5 text-xs font-bold text-zinc-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none cursor-pointer"
                       >
-                        <option value="eleven_multilingual_v2">eleven_multilingual_v2 (Recommended High Quality)</option>
+                        <option value="tts-1">tts-1 (Recommended High Quality)</option>
                         <option value="eleven_monolingual_v1">eleven_monolingual_v1 (Classic English Narrator)</option>
                         <option value="eleven_turbo_v2_5">eleven_turbo_v2_5 (High Speed Multilingual)</option>
                         <option value="eleven_flash_v2_5">eleven_flash_v2_5 (Ultra Low Latency)</option>
@@ -2692,7 +2692,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
               </div>
             )}
 
-            {/* SUBTAB 5: Export & ElevenLabs Tools */}
+            {/* SUBTAB 5: Export & VoiceStudio Tools */}
             {studioSubTab === 'export' && (
               <div className="space-y-6">
                 <div className="bg-amber-50 border border-amber-200 p-5 rounded-2xl space-y-2">
@@ -2700,7 +2700,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                     <Download className="w-4 h-4 text-amber-700" /> Export Options for Audio Production
                   </h4>
                   <p className="text-xs text-amber-800 leading-relaxed">
-                    Download complete production packages formatted for ElevenLabs Projects API, voice actors, and audio editing workstations (DAWs).
+                    Download complete production packages formatted for VoiceStudio Projects API, voice actors, and audio editing workstations (DAWs).
                   </p>
                 </div>
 
@@ -2712,7 +2712,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = `${activeChapter.title}_ElevenLabs_Script.json`;
+                      a.download = `${activeChapter.title}_VoiceStudio_Script.json`;
                       a.click();
                       URL.revokeObjectURL(url);
                     }}
@@ -2721,7 +2721,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                     <div className="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
                       <Download className="w-5 h-5" />
                     </div>
-                    <h4 className="text-sm font-bold text-zinc-900">ElevenLabs JSON Script</h4>
+                    <h4 className="text-sm font-bold text-zinc-900">VoiceStudio JSON Script</h4>
                     <p className="text-xs text-zinc-500">
                       Full structured JSON object with character voice assignments, pause timing, and sanitized text.
                     </p>
@@ -2752,7 +2752,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                     <div className="w-10 h-10 rounded-xl bg-purple-50 flex items-center justify-center text-purple-600 group-hover:bg-purple-600 group-hover:text-white transition-colors">
                       <FileText className="w-5 h-5" />
                     </div>
-                    <h4 className="text-sm font-bold text-zinc-900">ElevenLabs SSML (.xml)</h4>
+                    <h4 className="text-sm font-bold text-zinc-900">VoiceStudio SSML (.xml)</h4>
                     <p className="text-xs text-zinc-500">
                       Standard SSML document with break tags, phonetic pronunciations, and emotion cues.
                     </p>
@@ -2807,7 +2807,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
               No Audiobook Script Converted Yet
             </h3>
             <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-              Select a chapter above and click <strong className="text-indigo-600 font-bold">"Convert Chapter to Audiobook Script"</strong> to automatically sanitize text, isolate character dialogue, build a voice roster, and generate millisecond pause annotations for ElevenLabs TTS.
+              Select a chapter above and click <strong className="text-indigo-600 font-bold">"Convert Chapter to Audiobook Script"</strong> to automatically sanitize text, isolate character dialogue, build a voice roster, and generate millisecond pause annotations for VoiceStudio TTS.
             </p>
           </div>
           <button
@@ -2847,7 +2847,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
             </div>
 
             {/* AI Recommendation Quick Action */}
-            {selectedCharacterForCasting.suggested_elevenlabs_voice && (
+            {selectedCharacterForCasting.suggested_voice && (
               <div className="bg-gradient-to-r from-indigo-50 to-purple-50 p-4 rounded-2xl border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black text-xs shrink-0 shadow-xs">
@@ -2855,7 +2855,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
                   </div>
                   <div>
                     <h4 className="text-xs font-extrabold text-indigo-950">
-                      Recommended AI Match: <span className="text-indigo-700 underline">{selectedCharacterForCasting.suggested_elevenlabs_voice}</span>
+                      Recommended AI Match: <span className="text-indigo-700 underline">{selectedCharacterForCasting.suggested_voice}</span>
                     </h4>
                     <p className="text-[11px] text-indigo-800">
                       Matches this character's emotion, gender, and accent traits.
@@ -2865,7 +2865,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
                 <button
                   onClick={() => {
-                    const suggested = elevenLabsVoices.find(v => v.name.toLowerCase() === selectedCharacterForCasting.suggested_elevenlabs_voice?.toLowerCase() || v.name.toLowerCase().includes(selectedCharacterForCasting.suggested_elevenlabs_voice?.toLowerCase() || ''));
+                    const suggested = VoiceStudioVoices.find(v => v.name.toLowerCase() === selectedCharacterForCasting.suggested_voice?.toLowerCase() || v.name.toLowerCase().includes(selectedCharacterForCasting.suggested_voice?.toLowerCase() || ''));
                     if (suggested) {
                       handleAssignVoice(selectedCharacterForCasting.character_id, suggested.voice_id);
                       setSelectedCharacterForCasting(null);
@@ -2992,7 +2992,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
 
             {/* Voice Cards Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-h-[50vh] overflow-y-auto pr-1">
-              {elevenLabsVoices
+              {VoiceStudioVoices
                 .filter(v => {
                   if (voiceGenderFilter === 'male') {
                     if (getVoiceGender(v) !== 'male') return false;
@@ -3099,7 +3099,7 @@ export const AudiobookStudio: React.FC<AudiobookStudioProps> = ({
             {/* Modal Footer */}
             <div className="flex items-center justify-between pt-4 border-t border-zinc-200">
               <span className="text-xs text-zinc-500 font-medium">
-                {elevenLabsVoices.length} voice models available in library
+                {VoiceStudioVoices.length} voice models available in library
               </span>
               <button
                 onClick={() => setSelectedCharacterForCasting(null)}
