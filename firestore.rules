@@ -28,10 +28,9 @@ service cloud.firestore {
     // --- Entity Validation Helpers ---
 
     function isValidUserSettings(data) {
-      return data.keys().hasAll(['prompts']) &&
-             data.prompts is map &&
-             // Ensure optional fields are handled correctly
-             (data.keys().hasAll(['customApiKey']) ? (data.customApiKey is string && data.customApiKey.size() <= 500) : true);
+      return (!data.keys().hasAny(['prompts']) || data.prompts is map) &&
+             (!data.keys().hasAny(['customApiKey']) || (data.customApiKey is string && data.customApiKey.size() <= 500)) &&
+             (!data.keys().hasAny(['profile']) || data.profile is map);
     }
 
     function isValidProject(data) {
@@ -40,11 +39,14 @@ service cloud.firestore {
              data.title is string && data.title.size() <= 200 &&
              data.updatedAt is number &&
              data.category is string && data.category.size() <= 100 &&
-             (data.keys().hasAll(['idea']) ? (data.idea is string && data.idea.size() <= 10000) : true) &&
-             (data.keys().hasAll(['research']) ? (data.research is string && data.research.size() <= 1000000) : true) &&
-             (data.keys().hasAll(['outline']) ? (data.outline is string && data.outline.size() <= 1000000) : true) &&
-             (data.keys().hasAll(['bookDetails']) ? (data.bookDetails is string && data.bookDetails.size() <= 1000000) : true) &&
-             (data.keys().hasAll(['assets']) ? (data.assets is string && data.assets.size() <= 1000000) : true);
+             (!data.keys().hasAny(['idea']) || (data.idea is string && data.idea.size() <= 10000)) &&
+             (!data.keys().hasAny(['research']) || (data.research is string && data.research.size() <= 1000000)) &&
+             (!data.keys().hasAny(['outline']) || (data.outline is string && data.outline.size() <= 1000000)) &&
+             (!data.keys().hasAny(['bookDetails']) || (data.bookDetails is string && data.bookDetails.size() <= 1000000)) &&
+             (!data.keys().hasAny(['assets']) || (data.assets is string && data.assets.size() <= 1000000)) &&
+             (!data.keys().hasAny(['continuityMemory']) || (data.continuityMemory is string && data.continuityMemory.size() <= 1000000)) &&
+             (!data.keys().hasAny(['characterBible']) || (data.characterBible is string && data.characterBible.size() <= 1000000)) &&
+             (!data.keys().hasAny(['chapterIllustrations']) || (data.chapterIllustrations is string && data.chapterIllustrations.size() <= 1000000));
     }
 
     function isValidChapter(data) {
@@ -54,7 +56,7 @@ service cloud.firestore {
              data.title is string && data.title.size() <= 200 &&
              data.status is string && data.status.size() <= 50 &&
              data.order is number &&
-             (data.keys().hasAll(['content']) ? (data.content is string && data.content.size() <= 1000000) : true);
+             (!data.keys().hasAny(['content']) || (data.content is string && data.content.size() <= 1000000));
     }
 
     function isValidChat(data) {
@@ -88,7 +90,7 @@ service cloud.firestore {
                        isValidUserSettings(incoming());
       allow update: if isAuthenticated() && isValidId(userId) && isOwner(userId) &&
                        isValidUserSettings(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['customApiKey', 'prompts']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['customApiKey', 'prompts', 'profile']);
       allow delete: if isAuthenticated() && isOwner(userId);
     }
 
@@ -102,7 +104,7 @@ service cloud.firestore {
                        isOwner(existing().ownerId) &&
                        isValidProject(incoming()) &&
                        incoming().ownerId == existing().ownerId &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt', 'idea', 'category', 'research', 'outline', 'bookDetails', 'assets']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt', 'idea', 'category', 'research', 'outline', 'bookDetails', 'assets', 'continuityMemory', 'characterBible', 'chapterIllustrations']);
       allow delete: if isAuthenticated() && isValidId(projectId) && isOwner(existing().ownerId);
 
       match /chapters/{chapterId} {
@@ -139,6 +141,18 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['messages']);
         allow delete: if isAuthenticated() && isValidId(projectId) && isValidId(chatId) && isOwner(existing().ownerId);
       }
+    }
+
+    match /published_landings/{landingId} {
+      allow get: if isValidId(landingId);
+      allow list: if false;
+      allow create: if isAuthenticated() && isValidId(landingId) &&
+                       isOwner(incoming().ownerId);
+      allow update: if isAuthenticated() && isValidId(landingId) &&
+                       isOwner(existing().ownerId) &&
+                       incoming().ownerId == existing().ownerId;
+      allow delete: if isAuthenticated() && isValidId(landingId) &&
+                       isOwner(existing().ownerId);
     }
   }
 }

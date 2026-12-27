@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Sparkles, 
   Palette, 
@@ -31,7 +31,8 @@ import {
   extractCharacterProfilesFromManuscript,
   extractChapterScenesAndMoments,
   generateSceneIllustrationWithNanoBanana,
-  generateProceduralSceneSvg
+  generateProceduralSceneSvg,
+  planSequencedChapterVisuals
 } from '../services/geminiService';
 
 interface ChapterItem {
@@ -52,6 +53,10 @@ interface VisualDesignerStudioProps {
   onUpdateCharacterBible: (characters: CharacterProfile[]) => void;
   onUpdateIllustrations: (illustrations: ChapterIllustration[]) => void;
   onInsertIllustrationIntoChapter: (chapterId: string, markdownSnippet: string, position?: 'top' | 'bottom') => void;
+  onReplaceChapterContent?: (chapterId: string, newContent: string) => void;
+  onStoreImageInBag?: (assetId: string, dataUrl: string) => void;
+  referenceImages?: string[];
+  defaultImagesPerChapter?: number;
   onNavigateToChapter?: (chapterId: string) => void;
 }
 
@@ -114,6 +119,10 @@ export const VisualDesignerStudio: React.FC<VisualDesignerStudioProps> = ({
   onUpdateCharacterBible,
   onUpdateIllustrations,
   onInsertIllustrationIntoChapter,
+  onReplaceChapterContent,
+  onStoreImageInBag,
+  referenceImages = [],
+  defaultImagesPerChapter = 2,
   onNavigateToChapter
 }) => {
   const isChildren = bookCategory === 'children_stories';
@@ -127,6 +136,21 @@ export const VisualDesignerStudio: React.FC<VisualDesignerStudioProps> = ({
   const [activeTab, setActiveTab] = useState<'illustrator' | 'character_bible' | 'gallery'>('illustrator');
   const [selectedChapterId, setSelectedChapterId] = useState<string>(activeChapterId || chapters[0]?.id || '');
   
+  // Auto-Generate & Sequenced Placement state
+  const [autoScope, setAutoScope] = useState<'single' | 'all'>('all');
+  const [autoImagesPerChapter, setAutoImagesPerChapter] = useState<number>(Math.max(1, Math.min(4, defaultImagesPerChapter || 2)));
+  const [replaceExistingVisuals, setReplaceExistingVisuals] = useState<boolean>(true);
+  const [isAutoIllustrating, setIsAutoIllustrating] = useState<boolean>(false);
+  const [autoIllustrateProgress, setAutoIllustrateProgress] = useState<{
+    currentChapterIdx: number;
+    totalChapters: number;
+    currentImageIdx: number;
+    totalImagesInChapter: number;
+    statusText: string;
+    completedImages: number;
+  } | null>(null);
+  const stopAutoIllustrateRef = useRef<boolean>(false);
+
   // Scene extraction state
   const [isExtractingScenes, setIsExtractingScenes] = useState(false);
   const [extractedScenes, setExtractedScenes] = useState<ExtractedScene[]>([]);
@@ -326,6 +350,7 @@ export const VisualDesignerStudio: React.FC<VisualDesignerStudioProps> = ({
         artStyle: selectedArtStyle,
         aspectRatio,
         charactersInScene: activeCharacters,
+        referenceImages,
         bookCategory,
         apiKey: customApiKey
       });
@@ -353,37 +378,193 @@ export const VisualDesignerStudio: React.FC<VisualDesignerStudioProps> = ({
         showToast("Failed to generate visual. Please try another prompt.");
       }
     } catch (e: any) {
-      console.warn("Visual Studio generation fallback to procedural SVG:", e);
-      try {
-        const activeCharacters = hasCharacters ? characterBible.filter(c => selectedCharIds.includes(c.id)) : [];
-        const fallbackUrl = generateProceduralSceneSvg(basePrompt, colorMode, selectedArtStyle, activeCharacters, bookCategory);
-        if (fallbackUrl) {
-          const newIllustration: ChapterIllustration = {
-            id: 'illus_' + Date.now(),
-            chapterId: selectedChapterId,
-            sceneTitle: selectedScene?.title || `Visual for ${currentChapter?.title || 'Chapter'}`,
-            prompt: basePrompt,
-            imageUrl: fallbackUrl,
-            colorMode,
-            artStyle: selectedArtStyle,
-            aspectRatio,
-            characterNamesUsed: activeCharacters.map(c => c.name),
-            createdAt: Date.now(),
-            insertedInMarkdown: false
-          };
-          setLatestGeneratedImage(fallbackUrl);
-          onUpdateIllustrations([newIllustration, ...chapterIllustrations]);
-          showToast("Generated architectural visual schematic!");
-          setFeedbackInput('');
-          return;
-        }
-      } catch (fbErr) {
-        console.error(fbErr);
-      }
-      showToast("Generation error occurred. Please try again.");
+      console.error("Visual Studio generation error:", e);
+      showToast(e?.message || "Kunne ikke generere illustrasjon. Sjekk OpenAI- eller Gemini-nøkkelen din i User Settings -> Personal API Keys.");
     } finally {
       setIsGeneratingIllustration(false);
       setGenerationStep('');
+    }
+  };
+
+  // --- FRESH SEQUENCED AUTO-GENERATE & AUTO-PLACE ENGINE ---
+  const handleAutoGenerateAndPlaceFresh = async () => {
+    const targetChapters = autoScope === 'all'
+      ? chapters.filter(c => c.content && c.content.trim().length > 40)
+      : (currentChapter && currentChapter.content?.trim() ? [currentChapter] : []);
+
+    if (targetChapters.length === 0) {
+      showToast("No chapters with prose found to illustrate.");
+      return;
+    }
+
+    if (replaceExistingVisuals) {
+      const scopeLabel = autoScope === 'all'
+        ? `ALL ${targetChapters.length} chapters`
+        : `"${targetChapters[0].title}"`;
+      const confirmed = window.confirm(
+        `Generate ${autoImagesPerChapter} fresh illustration(s) per chapter for ${scopeLabel} using:\n` +
+        `• Style: ${selectedArtStyle}\n` +
+        `• Color: ${colorMode === 'black_and_white' ? 'Black & White' : 'Full Color'}\n` +
+        `• Aspect Ratio: ${aspectRatio}\n` +
+        `• Locked Cast: ${characterBible.length} character(s)\n\n` +
+        `Existing illustrations/placeholders in those chapter(s) will be replaced with fresh images placed in exact story sequence. Continue?`
+      );
+      if (!confirmed) return;
+    }
+
+    stopAutoIllustrateRef.current = false;
+    setIsAutoIllustrating(true);
+
+    const targetChapterIds = new Set(targetChapters.map(c => c.id));
+    let runningIllustrations: ChapterIllustration[] = replaceExistingVisuals
+      ? chapterIllustrations.filter(ill => !targetChapterIds.has(ill.chapterId))
+      : [...chapterIllustrations];
+
+    // Continuity references: use user's locked visual refs; if none locked yet, we'll auto-anchor on the first generated image
+    const activeRefs: string[] = [...referenceImages.slice(0, 3)];
+    let totalGenerated = 0;
+
+    try {
+      for (let chIdx = 0; chIdx < targetChapters.length; chIdx++) {
+        if (stopAutoIllustrateRef.current) break;
+        const ch = targetChapters[chIdx];
+
+        setAutoIllustrateProgress({
+          currentChapterIdx: chIdx + 1,
+          totalChapters: targetChapters.length,
+          currentImageIdx: 0,
+          totalImagesInChapter: autoImagesPerChapter,
+          statusText: `Reading Chapter ${chIdx + 1}/${targetChapters.length}: "${ch.title}"...`,
+          completedImages: totalGenerated
+        });
+
+        const { cleanParagraphs, slots } = await planSequencedChapterVisuals(
+          ch.content,
+          ch.title,
+          autoImagesPerChapter,
+          bookCategory,
+          characterBible.map(c => c.name),
+          customApiKey
+        );
+
+        if (stopAutoIllustrateRef.current) break;
+        if (cleanParagraphs.length === 0 || slots.length === 0) continue;
+
+        const insertedByParagraph = new Map<number, string[]>();
+        const newChapterIlls: ChapterIllustration[] = [];
+
+        for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+          if (stopAutoIllustrateRef.current) break;
+          const slot = slots[sIdx];
+
+          setAutoIllustrateProgress({
+            currentChapterIdx: chIdx + 1,
+            totalChapters: targetChapters.length,
+            currentImageIdx: sIdx + 1,
+            totalImagesInChapter: slots.length,
+            statusText: `Ch. ${chIdx + 1}/${targetChapters.length} • Drawing ${sIdx + 1}/${slots.length}: ${slot.sceneTitle}`,
+            completedImages: totalGenerated
+          });
+
+          // Match characters mentioned in this exact scene against Character Bible
+          const matchedChars = hasCharacters
+            ? characterBible.filter(c =>
+                slot.characterNames.some(
+                  n =>
+                    c.name.toLowerCase().includes(n.toLowerCase()) ||
+                    n.toLowerCase().includes(c.name.toLowerCase()) ||
+                    c.name.toLowerCase().split(' ')[0] === n.toLowerCase().split(' ')[0]
+                )
+              )
+            : [];
+          const charsForScene = matchedChars.length > 0
+            ? matchedChars
+            : (hasCharacters ? characterBible.filter(c => c.isLocked !== false).slice(0, 3) : []);
+
+          const fullScenePrompt = `${slot.visualPrompt}\n\nEXACT STORY MOMENT CONTEXT (illustrate this exact moment in logical sequence): "${slot.paragraphContext}"`;
+
+          const imageUrl = await generateSceneIllustrationWithNanoBanana({
+            scenePrompt: fullScenePrompt,
+            chapterTitle: ch.title,
+            colorMode,
+            artStyle: selectedArtStyle,
+            aspectRatio,
+            charactersInScene: charsForScene,
+            referenceImages: activeRefs,
+            bookCategory,
+            apiKey: customApiKey
+          });
+
+          if (imageUrl) {
+            const newId = `illus_${Date.now()}_${chIdx}_${sIdx}_${Math.random().toString(36).substring(2, 6)}`;
+            onStoreImageInBag?.(newId, imageUrl);
+
+            // Auto-anchor visual style/character continuity on the first generated image if no refs were locked yet
+            if (activeRefs.length === 0) {
+              activeRefs.push(imageUrl);
+            }
+
+            const cleanAlt = (slot.sceneTitle || slot.visualPrompt || 'Illustration')
+              .replace(/[\[\]\r\n()]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 140);
+
+            const mdTag = `![${cleanAlt}](asset:${newId})`;
+            const existingList = insertedByParagraph.get(slot.afterParagraphIndex) || [];
+            existingList.push(mdTag);
+            insertedByParagraph.set(slot.afterParagraphIndex, existingList);
+
+            const newIll: ChapterIllustration = {
+              id: newId,
+              chapterId: ch.id,
+              sceneTitle: slot.sceneTitle,
+              prompt: slot.visualPrompt,
+              imageUrl,
+              colorMode,
+              artStyle: selectedArtStyle,
+              aspectRatio,
+              characterNamesUsed: charsForScene.map(c => c.name),
+              createdAt: Date.now(),
+              insertedInMarkdown: true
+            };
+            newChapterIlls.push(newIll);
+            setLatestGeneratedImage(imageUrl);
+            totalGenerated++;
+          }
+        }
+
+        // Rebuild chapter markdown in exact chronological paragraph order
+        if (newChapterIlls.length > 0) {
+          const rebuiltBlocks: string[] = [];
+          cleanParagraphs.forEach((para, pIdx) => {
+            rebuiltBlocks.push(para);
+            const imgsHere = insertedByParagraph.get(pIdx);
+            if (imgsHere && imgsHere.length > 0) {
+              imgsHere.forEach(tag => rebuiltBlocks.push(tag));
+            }
+          });
+          const rebuiltContent = rebuiltBlocks.join('\n\n');
+
+          if (onReplaceChapterContent) {
+            onReplaceChapterContent(ch.id, rebuiltContent);
+          }
+          runningIllustrations = [...newChapterIlls, ...runningIllustrations];
+          onUpdateIllustrations(runningIllustrations);
+        }
+      }
+
+      if (stopAutoIllustrateRef.current) {
+        showToast(`Stopped. Saved ${totalGenerated} freshly generated & placed illustration(s).`);
+      } else {
+        showToast(`Done! Generated & placed ${totalGenerated} fresh illustration(s) in exact story order.`);
+      }
+    } catch (err: any) {
+      console.error("Auto-illustrate error:", err);
+      showToast(err?.message || "Auto-illustration stopped due to an API error. Completed chapters were saved.");
+    } finally {
+      setIsAutoIllustrating(false);
+      setAutoIllustrateProgress(null);
     }
   };
 
@@ -569,6 +750,151 @@ export const VisualDesignerStudio: React.FC<VisualDesignerStudioProps> = ({
                     ? "Nano Banana reads your chapter text, detects key architecture workflows, cloud components, or procedures, and generates ready-to-render visual prompts." 
                     : "Nano Banana reads your chapter prose, finds the most visual moments, and formulates ready-to-draw scene prompts."}
                 </p>
+              </div>
+
+              {/* Fresh Sequenced Auto-Generate & Auto-Place Card */}
+              <div className="bg-gradient-to-br from-indigo-50 via-white to-amber-50/60 rounded-3xl border border-indigo-200 p-5 shadow-sm space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-extrabold text-indigo-950 uppercase tracking-wider flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    Auto-Generate & Auto-Place
+                  </h4>
+                  <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                    Fresh & Sequenced
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-zinc-600 leading-snug">
+                  Reads each chapter from start to finish, creates fresh illustrations using your chosen style &amp; locked cast, and places them right after the matching paragraphs in logical story order.
+                </p>
+
+                {/* Scope Toggle */}
+                <div className="grid grid-cols-2 gap-1.5 bg-zinc-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    disabled={isAutoIllustrating}
+                    onClick={() => setAutoScope('single')}
+                    className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      autoScope === 'single'
+                        ? 'bg-white text-indigo-900 shadow-xs'
+                        : 'text-zinc-500 hover:text-zinc-700'
+                    }`}
+                  >
+                    Selected Chapter
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isAutoIllustrating}
+                    onClick={() => setAutoScope('all')}
+                    className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      autoScope === 'all'
+                        ? 'bg-white text-indigo-900 shadow-xs'
+                        : 'text-zinc-500 hover:text-zinc-700'
+                    }`}
+                  >
+                    All Chapters ({chapters.length})
+                  </button>
+                </div>
+
+                {/* Images Per Chapter Selector */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-zinc-700">Images per chapter:</span>
+                  <div className="flex items-center gap-1">
+                    {[1, 2, 3, 4].map(num => (
+                      <button
+                        key={num}
+                        type="button"
+                        disabled={isAutoIllustrating}
+                        onClick={() => setAutoImagesPerChapter(num)}
+                        className={`w-8 h-7 rounded-lg text-xs font-extrabold transition-all cursor-pointer border ${
+                          autoImagesPerChapter === num
+                            ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:bg-indigo-50'
+                        }`}
+                      >
+                        {num}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Replace Existing Checkbox */}
+                <label className="flex items-start gap-2 text-[11px] text-zinc-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={replaceExistingVisuals}
+                    disabled={isAutoIllustrating}
+                    onChange={(e) => setReplaceExistingVisuals(e.target.checked)}
+                    className="mt-0.5 rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>
+                    <strong>Fresh start:</strong> Ignore &amp; replace existing illustrations/placeholders
+                  </span>
+                </label>
+
+                {/* Active Continuity Info */}
+                <div className="text-[10px] text-indigo-900/80 bg-indigo-50/80 border border-indigo-100 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                  <span>
+                    {referenceImages.length > 0
+                      ? `🔒 Using ${referenceImages.length} locked visual ref(s) + ${characterBible.length} cast profile(s)`
+                      : `✨ Uses ${characterBible.length} locked cast profile(s) + auto-anchors on 1st image`}
+                  </span>
+                </div>
+
+                {/* Action / Progress */}
+                {isAutoIllustrating && autoIllustrateProgress ? (
+                  <div className="space-y-2.5 bg-white border border-indigo-200 rounded-2xl p-3">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-indigo-900">
+                      <span className="flex items-center gap-1.5">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                        Ch. {autoIllustrateProgress.currentChapterIdx}/{autoIllustrateProgress.totalChapters}
+                      </span>
+                      <span className="text-emerald-700">{autoIllustrateProgress.completedImages} saved</span>
+                    </div>
+                    <p className="text-[11px] text-zinc-600 truncate" title={autoIllustrateProgress.statusText}>
+                      {autoIllustrateProgress.statusText}
+                    </p>
+                    <div className="w-full h-1.5 bg-zinc-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-indigo-500 to-amber-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.max(
+                            8,
+                            Math.round(
+                              ((autoIllustrateProgress.currentChapterIdx - 1 + autoIllustrateProgress.currentImageIdx / Math.max(1, autoIllustrateProgress.totalImagesInChapter)) /
+                                Math.max(1, autoIllustrateProgress.totalChapters)) *
+                                100
+                            )
+                          )}%`
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopAutoIllustrateRef.current = true;
+                        showToast("Stopping after current image finishes...");
+                      }}
+                      className="w-full py-1.5 px-3 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl text-[11px] font-bold transition-colors cursor-pointer"
+                    >
+                      Stop &amp; Keep Completed Chapters
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleAutoGenerateAndPlaceFresh}
+                    disabled={isAutoIllustrating || isGeneratingIllustration || chapters.length === 0}
+                    className="w-full py-3 px-4 bg-gradient-to-r from-indigo-600 via-violet-600 to-amber-500 hover:from-indigo-700 hover:to-amber-600 text-white text-xs font-extrabold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-4 h-4 text-yellow-200" />
+                    <span>
+                      {autoScope === 'all'
+                        ? `Auto-Generate & Place (${autoImagesPerChapter}/ch • All ${chapters.length})`
+                        : `Auto-Generate & Place (${autoImagesPerChapter} in This Chapter)`}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {/* Quick Presets for Technical Guides & Non-Fiction */}

@@ -1,5 +1,5 @@
 import { db, auth } from './firebase';
-import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, query, where } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, query, where, writeBatch } from 'firebase/firestore';
 
 export interface ProjectSave {
   id: string; // Document ID
@@ -32,6 +32,128 @@ export interface TrashItem {
 }
 
 let isFirestoreQuotaExceeded = false;
+
+// --- IndexedDB High-Capacity Image Store (survives reloads, no 5MB localStorage / 1MB Firestore cap) ---
+const IDB_NAME = 'bookforge_image_store';
+const IDB_STORE = 'images';
+
+function openImageDB(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(IDB_STORE)) {
+          database.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveImagesToIDB(projectId: string, entries: Record<string, string>): Promise<void> {
+  const keys = Object.keys(entries).filter(k => entries[k] && entries[k].length > 50);
+  if (keys.length === 0) return;
+  const database = await openImageDB();
+  if (!database) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      for (const key of keys) {
+        store.put(entries[key], `${projectId}::${key}`);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadProjectImagesFromIDB(projectId: string): Promise<Record<string, string>> {
+  const database = await openImageDB();
+  if (!database) return {};
+  return new Promise((resolve) => {
+    const result: Record<string, string> = {};
+    try {
+      const tx = database.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const prefix = `${projectId}::`;
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          const k = String(cursor.key);
+          if (k.startsWith(prefix) && typeof cursor.value === 'string') {
+            result[k.slice(prefix.length)] = cursor.value;
+          }
+          cursor.continue();
+        } else {
+          resolve(result);
+        }
+      };
+      req.onerror = () => resolve(result);
+    } catch {
+      resolve(result);
+    }
+  });
+}
+
+async function hydrateProjectImages(project: ProjectSave | null): Promise<ProjectSave | null> {
+  if (!project || !project.id) return project;
+  try {
+    const stored = await loadProjectImagesFromIDB(project.id);
+    if (Object.keys(stored).length === 0) return project;
+
+    const hydratedIllustrations = Array.isArray(project.chapterIllustrations)
+      ? project.chapterIllustrations.map((ill: any) => ({
+          ...ill,
+          imageUrl: (ill.imageUrl && ill.imageUrl.length > 50) ? ill.imageUrl : (stored[ill.id] || ill.imageUrl || '')
+        }))
+      : project.chapterIllustrations;
+
+    const hydratedAssets = project.assets
+      ? {
+          ...project.assets,
+          coverUrl: (project.assets.coverUrl && project.assets.coverUrl.length > 50)
+            ? project.assets.coverUrl
+            : (stored['__cover__'] || project.assets.coverUrl || null)
+        }
+      : project.assets;
+
+    return {
+      ...project,
+      chapterIllustrations: hydratedIllustrations,
+      assets: hydratedAssets
+    };
+  } catch {
+    return project;
+  }
+}
+
+function buildLightweightProjectPayload(project: ProjectSave): ProjectSave {
+  return {
+    ...project,
+    chapterIllustrations: Array.isArray(project.chapterIllustrations)
+      ? project.chapterIllustrations.map((ill: any) => ({
+          ...ill,
+          imageUrl: ill.imageUrl && ill.imageUrl.length > 35000 ? '' : ill.imageUrl
+        }))
+      : project.chapterIllustrations,
+    assets: project.assets
+      ? {
+          ...project.assets,
+          coverUrl: project.assets?.coverUrl && project.assets.coverUrl.length > 35000 ? '' : project.assets?.coverUrl
+        }
+      : project.assets
+  };
+}
 
 // Helper to test if a project contains meaningful user content (avoids creating ghost blank drafts)
 export const hasProjectContent = (proj: any): boolean => {
@@ -310,9 +432,30 @@ export const getProjectsList = async (): Promise<any[]> => {
 };
 
 export const saveProject = async (project: ProjectSave) => {
-  // Always save to LocalStorage immediately
+  // 1. Persist all heavy full-res illustrations & cover to IndexedDB (unlimited local storage, survives Ctrl+F5!)
   try {
-    localStorage.setItem(`kdp_project_${project.id}`, JSON.stringify(project));
+    const idbEntries: Record<string, string> = {};
+    if (Array.isArray(project.chapterIllustrations)) {
+      for (const ill of project.chapterIllustrations) {
+        if (ill?.id && typeof ill.imageUrl === 'string' && ill.imageUrl.length > 50) {
+          idbEntries[ill.id] = ill.imageUrl;
+        }
+      }
+    }
+    if (project.assets?.coverUrl && typeof project.assets.coverUrl === 'string' && project.assets.coverUrl.length > 50) {
+      idbEntries['__cover__'] = project.assets.coverUrl;
+    }
+    if (Object.keys(idbEntries).length > 0) {
+      await saveImagesToIDB(project.id, idbEntries);
+    }
+  } catch (idbErr) {
+    console.warn("IndexedDB image save warning:", idbErr);
+  }
+
+  // 2. Always save lightweight metadata to LocalStorage immediately (never exceeds 5MB quota!)
+  const lightweight = buildLightweightProjectPayload(project);
+  try {
+    localStorage.setItem(`kdp_project_${project.id}`, JSON.stringify(lightweight));
     updateLocalStorageIndex({
       id: project.id,
       title: project.title,
@@ -322,38 +465,6 @@ export const saveProject = async (project: ProjectSave) => {
     });
   } catch (e: any) {
     console.warn("LocalStorage save failed:", e);
-    // If quota exceeded due to heavy base64 illustrations or covers, save lightweight version
-    // without heavy image payloads so written chapter text & outlines are never lost!
-    if (e?.name === 'QuotaExceededError' || e?.code === 22 || e?.number === -2147024882 || String(e).toLowerCase().includes('quota')) {
-      try {
-        const lightweight: ProjectSave = {
-          ...project,
-          chapterIllustrations: Array.isArray(project.chapterIllustrations)
-            ? project.chapterIllustrations.map((ill: any) => ({
-                ...ill,
-                imageUrl: ill.imageUrl && ill.imageUrl.length > 50000 ? '' : ill.imageUrl
-              }))
-            : project.chapterIllustrations,
-          assets: project.assets
-            ? {
-                ...project.assets,
-                coverUrl: project.assets?.coverUrl && project.assets.coverUrl.length > 50000 ? '' : project.assets?.coverUrl
-              }
-            : project.assets
-        };
-        localStorage.setItem(`kdp_project_${project.id}`, JSON.stringify(lightweight));
-        updateLocalStorageIndex({
-          id: project.id,
-          title: project.title,
-          updatedAt: project.updatedAt || Date.now(),
-          category: project.category,
-          idea: project.idea
-        });
-        console.info("Saved lightweight project to LocalStorage to preserve manuscript text under quota pressure.");
-      } catch (inner) {
-        console.error("Critical: LocalStorage completely full, unable to save even lightweight version:", inner);
-      }
-    }
   }
 
   if (isFirestoreQuotaExceeded || !auth.currentUser) return;
@@ -361,49 +472,84 @@ export const saveProject = async (project: ProjectSave) => {
   try {
     const docRef = doc(db, 'projects', project.id);
     
+    // Use lightweight payload for Firestore parent doc so it NEVER exceeds Firestore's 1 MiB document limit
     const projData = {
       ownerId: auth.currentUser.uid,
-      title: project.title || 'Untitled Book',
-      updatedAt: project.updatedAt || Date.now(),
-      idea: project.idea || '',
-      category: project.category || 'non_fiction',
-      research: project.research ? JSON.stringify(project.research) : "null",
-      outline: project.outline || '',
-      bookDetails: project.bookDetails ? JSON.stringify(project.bookDetails) : "null",
-      assets: project.assets ? JSON.stringify(project.assets) : "null",
-      continuityMemory: project.continuityMemory ? JSON.stringify(project.continuityMemory) : "null",
-      characterBible: project.characterBible ? JSON.stringify(project.characterBible) : "null",
-      chapterIllustrations: project.chapterIllustrations ? JSON.stringify(project.chapterIllustrations) : "null"
+      title: lightweight.title || 'Untitled Book',
+      updatedAt: lightweight.updatedAt || Date.now(),
+      idea: lightweight.idea || '',
+      category: lightweight.category || 'non_fiction',
+      research: lightweight.research ? JSON.stringify(lightweight.research) : "null",
+      outline: lightweight.outline || '',
+      bookDetails: lightweight.bookDetails ? JSON.stringify(lightweight.bookDetails) : "null",
+      assets: lightweight.assets ? JSON.stringify(lightweight.assets) : "null",
+      continuityMemory: lightweight.continuityMemory ? JSON.stringify(lightweight.continuityMemory) : "null",
+      characterBible: lightweight.characterBible ? JSON.stringify(lightweight.characterBible) : "null",
+      chapterIllustrations: lightweight.chapterIllustrations ? JSON.stringify(lightweight.chapterIllustrations) : "null"
     };
 
     await setDoc(docRef, projData, { merge: true });
 
-    // Handle chapters independently in subcollections
+    // Handle chapters & chats in a Firestore WriteBatch (faster + removes deleted "zombie" chapters)
+    const batch = writeBatch(db);
+    let batchOps = 0;
+
     if (Array.isArray(project.chapters)) {
-      for (const chap of project.chapters) {
-         const chapRef = doc(db, 'projects', project.id, 'chapters', chap.id);
-         await setDoc(chapRef, {
-             projectId: project.id,
-             ownerId: auth.currentUser.uid,
-             title: chap.title || '',
-             content: chap.content || '',
-             status: chap.status || 'pending',
-             order: project.chapters.indexOf(chap)
-         }, { merge: true });
+      const currentChapterIds = new Set(project.chapters.map((c: any) => c.id));
+      // Prune chapters deleted locally so they don't resurrect on next load
+      try {
+        const existingChQ = query(
+          collection(db, 'projects', project.id, 'chapters'),
+          where('ownerId', '==', auth.currentUser.uid)
+        );
+        const existingChSnap = await getDocs(existingChQ);
+        existingChSnap.forEach((d) => {
+          if (!currentChapterIds.has(d.id)) {
+            batch.delete(d.ref);
+            batchOps++;
+          }
+        });
+      } catch (pruneErr) {
+        console.warn("Could not prune deleted chapters from Firestore:", pruneErr);
+      }
+
+      project.chapters.forEach((chap, idx) => {
+        const chapRef = doc(db, 'projects', project.id, 'chapters', chap.id);
+        batch.set(
+          chapRef,
+          {
+            projectId: project.id,
+            ownerId: auth.currentUser!.uid,
+            title: chap.title || '',
+            content: chap.content || '',
+            status: chap.status || 'pending',
+            order: idx
+          },
+          { merge: true }
+        );
+        batchOps++;
+      });
+    }
+
+    if (project.chats) {
+      for (const [targetId, messages] of Object.entries(project.chats)) {
+        const chatRef = doc(db, 'projects', project.id, 'chats', targetId);
+        batch.set(
+          chatRef,
+          {
+            projectId: project.id,
+            ownerId: auth.currentUser.uid,
+            targetId: targetId,
+            messages: JSON.stringify(messages)
+          },
+          { merge: true }
+        );
+        batchOps++;
       }
     }
 
-    // Handle chats independently
-    if (project.chats) {
-        for (const [targetId, messages] of Object.entries(project.chats)) {
-            const chatRef = doc(db, 'projects', project.id, 'chats', targetId);
-            await setDoc(chatRef, {
-                projectId: project.id,
-                ownerId: auth.currentUser.uid,
-                targetId: targetId,
-                messages: JSON.stringify(messages)
-            }, { merge: true });
-        }
+    if (batchOps > 0) {
+      await batch.commit();
     }
   } catch(e: any) {
     if (e?.code === 'resource-exhausted' || e?.message?.includes('Quota limit exceeded')) {
@@ -425,13 +571,13 @@ export const loadProject = async (id: string): Promise<ProjectSave | null> => {
   }
 
   if (isFirestoreQuotaExceeded || !auth.currentUser) {
-    return localData;
+    return await hydrateProjectImages(localData);
   }
 
   try {
     const pjRef = doc(db, 'projects', id);
     const pjSnap = await getDoc(pjRef);
-    if (!pjSnap.exists()) return localData;
+    if (!pjSnap.exists()) return await hydrateProjectImages(localData);
 
     const proj = pjSnap.data() as any;
 
@@ -474,10 +620,10 @@ export const loadProject = async (id: string): Promise<ProjectSave | null> => {
     };
 
     if (localData && localData.updatedAt && localData.updatedAt > (remoteProj.updatedAt || 0)) {
-      return localData;
+      return await hydrateProjectImages(localData);
     }
 
-    return remoteProj;
+    return await hydrateProjectImages(remoteProj);
   } catch(e: any) {
     if (e?.code === 'resource-exhausted' || e?.message?.includes('Quota limit exceeded')) {
       isFirestoreQuotaExceeded = true;
@@ -485,7 +631,7 @@ export const loadProject = async (id: string): Promise<ProjectSave | null> => {
     } else {
       console.warn("Load failed:", e);
     }
-    return localData;
+    return await hydrateProjectImages(localData);
   }
 };
 
@@ -611,12 +757,13 @@ export const savePublishedLandingPage = async (data: PublishedLandingData) => {
     console.warn("LocalStorage published landing save failed:", e);
   }
 
-  if (isFirestoreQuotaExceeded) return;
+  if (isFirestoreQuotaExceeded || !auth.currentUser) return;
 
   try {
     const docRef = doc(db, 'published_landings', data.id);
     await setDoc(docRef, {
       ...data,
+      ownerId: auth.currentUser.uid,
       bookDetails: data.bookDetails ? JSON.stringify(data.bookDetails) : "null",
       landingCopyData: data.landingCopyData ? JSON.stringify(data.landingCopyData) : "null"
     }, { merge: true });

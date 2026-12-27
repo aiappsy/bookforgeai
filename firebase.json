@@ -1,4 +1,8 @@
 {
+  "firestore": {
+    "database": "ai-studio-b85a737d-780e-4cea-b592-b7df3f9a3106",
+    "rules": "firestore.rules"
+  },
   "hosting": {
     "site": "scriptpilot-app",
     "public": "dist",

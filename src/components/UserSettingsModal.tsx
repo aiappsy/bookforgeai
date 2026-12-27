@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { UserProfile } from '../services/firebase';
 import { testGeminiApiKey } from '../services/geminiService';
+import { saveUserSettings } from '../services/storage';
 
 interface UserSettingsModalProps {
   isOpen: boolean;
@@ -54,14 +55,21 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
 
   // BYOK API Keys
   const [userGeminiKey, setUserGeminiKey] = useState(
-    localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || process.env.GEMINI_API_KEY || ''
+    localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || ''
   );
   const [userElevenLabsKey, setUserElevenLabsKey] = useState(
     localStorage.getItem('user_custom_elevenlabs_key') || localStorage.getItem('elevenlabs_api_key') || ''
   );
+  const [userOpenAIKey, setUserOpenAIKey] = useState(
+    localStorage.getItem('user_custom_openai_key') || localStorage.getItem('openai_api_key') || ''
+  );
+  const [preferredGeminiModel, setPreferredGeminiModel] = useState(
+    localStorage.getItem('user_preferred_gemini_model') || 'gemini-3.5-flash-lite'
+  );
 
   const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [showElevenKey, setShowElevenKey] = useState(false);
+  const [showOpenAIKey, setShowOpenAIKey] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [testingGemini, setTestingGemini] = useState(false);
@@ -82,6 +90,12 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       setUserElevenLabsKey(
         localStorage.getItem('user_custom_elevenlabs_key') || localStorage.getItem('elevenlabs_api_key') || ''
       );
+      setUserOpenAIKey(
+        localStorage.getItem('user_custom_openai_key') || localStorage.getItem('openai_api_key') || ''
+      );
+      setPreferredGeminiModel(
+        localStorage.getItem('user_preferred_gemini_model') || 'gemini-3.5-flash-lite'
+      );
     }
   }, [isOpen, initialTab, userProfile]);
 
@@ -100,14 +114,17 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       localStorage.setItem('user_author_bio', authorBio);
       localStorage.setItem('user_favorite_genre', favoriteGenre);
       localStorage.setItem('user_default_language', defaultLanguage);
+      localStorage.setItem('user_preferred_gemini_model', preferredGeminiModel);
 
-      // Save BYOK Keys across standard local storage identifiers
+      // Save BYOK Keys across standard local storage identifiers & sync to Firestore settings
       if (trimmedGemini) {
         localStorage.setItem('user_custom_gemini_key', trimmedGemini);
         localStorage.setItem('gemini_api_key', trimmedGemini);
+        saveUserSettings({ customApiKey: trimmedGemini }).catch(() => {});
       } else {
         localStorage.removeItem('user_custom_gemini_key');
         localStorage.removeItem('gemini_api_key');
+        saveUserSettings({ customApiKey: '' }).catch(() => {});
       }
 
       if (trimmedEleven) {
@@ -116,6 +133,15 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       } else {
         localStorage.removeItem('user_custom_elevenlabs_key');
         localStorage.removeItem('elevenlabs_api_key');
+      }
+
+      const trimmedOpenAI = userOpenAIKey.trim();
+      if (trimmedOpenAI) {
+        localStorage.setItem('user_custom_openai_key', trimmedOpenAI);
+        localStorage.setItem('openai_api_key', trimmedOpenAI);
+      } else {
+        localStorage.removeItem('user_custom_openai_key');
+        localStorage.removeItem('openai_api_key');
       }
 
       if (userProfile && onProfileUpdated) {
@@ -389,6 +415,30 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                       <span>{testResult.message}</span>
                     </div>
                   )}
+
+                  <div className="pt-3 border-t border-zinc-200/80 space-y-1.5">
+                    <label className="block text-xs font-bold text-zinc-700">
+                      Preferred Gemini Text Model <span className="text-zinc-400 font-normal">(auto-fallback enabled)</span>
+                    </label>
+                    <select
+                      value={preferredGeminiModel}
+                      onChange={(e) => {
+                        setPreferredGeminiModel(e.target.value);
+                        localStorage.setItem('user_preferred_gemini_model', e.target.value);
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-800 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                    >
+                      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Recommended — High Daily Quota &amp; Fast)</option>
+                      <option value="gemini-3-flash-preview">Gemini 3 Flash Preview (20/day Free Tier limit)</option>
+                      <option value="gemini-3.8-flash">Gemini 3.8 Flash (Latest Flash — auto-fallback if busy)</option>
+                      <option value="gemini-4-neon">Gemini 4 Neon (Flagship — auto-fallback on rate-limit)</option>
+                      <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro Preview (Deep Literary Reasoning)</option>
+                      <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (Ultra-Fast / High Volume)</option>
+                    </select>
+                    <p className="text-[11px] text-zinc-500">
+                      Covers &amp; illustrations use <strong>Nano Banana 2.1</strong> and Audiobook TTS uses <strong>Gemini 3.8 Flash TTS</strong> with automatic fallback.
+                    </p>
+                  </div>
                 </div>
               </div>
 
@@ -476,6 +526,57 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                       className="absolute right-3 top-2.5 text-zinc-400 hover:text-zinc-600 cursor-pointer"
                     >
                       {showElevenKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Step 3: OpenAI API Key (For High-Res Book Illustrations & Covers) */}
+              <div className="bg-zinc-50 p-5 rounded-2xl border border-zinc-200 space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-black flex items-center justify-center">
+                        3
+                      </span>
+                      <h4 className="text-sm font-extrabold text-zinc-900">
+                        OpenAI API Key <span className="text-zinc-400 font-normal">(Recommended for Book Illustrations &amp; Covers)</span>
+                      </h4>
+                    </div>
+                    <p className="text-xs text-zinc-500 mt-1 pl-7">
+                      Powers real publication-grade storybook illustrations &amp; covers via <strong>gpt-image-1.5 / gpt-image-2</strong> (especially useful when Gemini image quota is limited).
+                    </p>
+                  </div>
+
+                  <span
+                    className={`text-[10px] font-extrabold px-3 py-1 rounded-full uppercase border shrink-0 ${
+                      userOpenAIKey.trim().length > 10
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-zinc-100 text-zinc-600 border-zinc-200'
+                    }`}
+                  >
+                    {userOpenAIKey.trim().length > 10 ? '✓ Image Key Set' : 'Optional'}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-zinc-700">
+                    Paste OpenAI API Key:
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showOpenAIKey ? 'text' : 'password'}
+                      value={userOpenAIKey}
+                      onChange={(e) => setUserOpenAIKey(e.target.value)}
+                      placeholder="sk-proj-..."
+                      className="w-full px-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500 pr-10"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOpenAIKey(!showOpenAIKey)}
+                      className="absolute right-3 top-2.5 text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                    >
+                      {showOpenAIKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
                 </div>
@@ -575,6 +676,10 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                     className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
                   >
                     <option value="English">English (US/UK)</option>
+                    <option value="Norwegian (Bokmål)">Norwegian (Bokmål)</option>
+                    <option value="Norwegian (Nynorsk)">Norwegian (Nynorsk)</option>
+                    <option value="Swedish">Swedish (Svenska)</option>
+                    <option value="Danish">Danish (Dansk)</option>
                     <option value="Spanish">Spanish (Español)</option>
                     <option value="French">French (Français)</option>
                     <option value="German">German (Deutsch)</option>
@@ -604,48 +709,28 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   <div className="flex items-center gap-2">
                     <Crown className="w-5 h-5 text-amber-500" />
                     <span className="text-sm font-extrabold text-blue-950 uppercase">
-                      Current Account Plan: {userProfile?.plan || 'Free'} Tier
+                      BYOK Unlimited Edition
                     </span>
                   </div>
                   <span className="text-xs font-black bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full uppercase border border-emerald-300">
-                    {userProfile?.subscriptionStatus || 'Active'}
+                    Active
                   </span>
                 </div>
 
-                {/* Usage Bar */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-bold text-zinc-700">
-                    <span>AI Words Used This Month</span>
-                    <span>
-                      {(userProfile?.monthlyAIWordUsage || 0).toLocaleString()} / {(userProfile?.monthlyAIWordLimit || 10000).toLocaleString()} words
-                    </span>
-                  </div>
-                  <div className="w-full bg-zinc-200 h-3 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-500 ${
-                        usagePercent > 90 ? 'bg-red-500' : usagePercent > 70 ? 'bg-amber-500' : 'bg-blue-600'
-                      }`}
-                      style={{ width: `${usagePercent}%` }}
-                    />
-                  </div>
-                  <span className="text-[10px] text-zinc-500 block">
-                    Resets automatically at the start of your billing cycle.
-                  </span>
-                </div>
+                <p className="text-xs text-zinc-700 leading-relaxed">
+                  You are running <strong>manus</strong> in direct <strong>Bring Your Own Key (BYOK)</strong> mode. All studio features — full-length book drafting, 300 DPI KDP Cover Studio, Audiobook TTS, Humanizer, and KDP Niche Research — are unlocked using your personal Gemini &amp; ElevenLabs API keys with zero platform markups.
+                </p>
 
                 <div className="pt-2 flex items-center justify-between gap-4">
-                  <p className="text-xs text-zinc-600">
-                    Need higher AI word quotas, 300 DPI Cover Studio, or ElevenLabs Voice Synthesis?
-                  </p>
+                  <span className="text-xs text-zinc-600">
+                    AI words generated this month: <strong>{(userProfile?.monthlyAIWordUsage || 0).toLocaleString()}</strong>
+                  </span>
                   <button
-                    onClick={() => {
-                      onClose();
-                      if (onOpenSubscriptions) onOpenSubscriptions();
-                    }}
+                    onClick={() => setActiveTab('api')}
                     className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-extrabold rounded-xl text-xs transition-all shadow-md shrink-0 cursor-pointer flex items-center gap-2"
                   >
                     <Zap className="w-4 h-4 text-amber-300" />
-                    <span>View Subscription Plans</span>
+                    <span>Manage Personal API Keys</span>
                   </button>
                 </div>
               </div>

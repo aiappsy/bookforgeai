@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, ChangeEvent } from 'react';
+import React, { useState, useRef, useEffect, useMemo, ChangeEvent, lazy, Suspense } from 'react';
 import { BookOpen, FileText, Image as ImageIcon, Headphones, Settings, CheckCircle2, Loader2, Download, PlayCircle, MessageSquare, Send, ChevronRight, ChevronLeft, PanelLeft, List, Key, X, UploadCloud, Library, Plus, Paperclip, User, Tag, Type, Sparkles, Link, Menu, Trash2, Save, Edit3, Sliders, Check, RotateCcw, RotateCw, History, SlidersHorizontal, Palette, Copy, Wand2, LifeBuoy, AlertTriangle, RefreshCw, Layers, Box, Eye, Book, Megaphone, Share2, Mail, Globe, Compass, ExternalLink, Calendar, Award, Search, HelpCircle, DollarSign, Square, ListTree, AlignLeft, Printer, TrendingUp, Brain, Bot, GripVertical, ChevronUp, ChevronDown } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import Markdown from 'react-markdown';
@@ -42,6 +42,7 @@ import {
   ChapterIllustration
 } from './services/geminiService';
 import { exportToDocx, exportEpubManuscript, exportPublishingZipBundle, exportLandingPageHtml, getLandingPageHtmlString } from './services/exportService';
+import { openInteractiveFlipbook, downloadInteractiveFlipbookHtml } from './services/flipbookExportService';
 import { extractTextFromFile } from './utils/fileParser';
 import { saveProject, loadProject, getProjectsList, deleteProject, getUserSettings, saveUserSettings, saveEmergencySnapshot, scanAllLocalBackups, savePublishedLandingPage, getPublishedLandingPage, deletePublishedLandingPage, PublishedLandingData, moveToTrash, getTrashList, restoreFromTrash, permanentlyDeleteFromTrash, emptyTrash, TrashItem, hasProjectContent } from './services/storage';
 import { auth, loginWithGoogle, logoutUser, getUserProfile, ensureUserProfile, trackAIWordUsage, UserProfile } from './services/firebase';
@@ -51,15 +52,13 @@ import { HelpDrawer } from './components/HelpDrawer';
 import { PriceRoyaltyCalculator } from './components/PriceRoyaltyCalculator';
 import { BetaReaderSimulator } from './components/BetaReaderSimulator';
 import { AudiobookAssistant } from './components/AudiobookAssistant';
-import { TableOfContentsStudio } from './components/TableOfContentsStudio';
-import { HumanizerStudio } from './components/HumanizerStudio';
-import { AudiobookStudio } from './components/AudiobookStudio';
-import { AmazonNicheResearchStudio } from './components/AmazonNicheResearchStudio';
-import { VisualDesignerStudio } from './components/VisualDesignerStudio';
+const TableOfContentsStudio = lazy(() => import('./components/TableOfContentsStudio').then(m => ({ default: m.TableOfContentsStudio })));
+const HumanizerStudio = lazy(() => import('./components/HumanizerStudio').then(m => ({ default: m.HumanizerStudio })));
+const AudiobookStudio = lazy(() => import('./components/AudiobookStudio').then(m => ({ default: m.AudiobookStudio })));
+const AmazonNicheResearchStudio = lazy(() => import('./components/AmazonNicheResearchStudio').then(m => ({ default: m.AmazonNicheResearchStudio })));
+const VisualDesignerStudio = lazy(() => import('./components/VisualDesignerStudio').then(m => ({ default: m.VisualDesignerStudio })));
 import { ContinuityMemoryModal } from './components/ContinuityMemoryModal';
 import { AuthModal } from './components/AuthModal';
-import { SubscriptionModal } from './components/SubscriptionModal';
-import { AdminPayPalSettingsModal } from './components/AdminPayPalSettingsModal';
 import { UserSettingsModal } from './components/UserSettingsModal';
 import { SupportAiAssistantModal } from './components/SupportAiAssistantModal';
 import { PipelineStepper } from './components/PipelineStepper';
@@ -131,6 +130,8 @@ export const DEFAULT_CATEGORY_PROMPTS: Record<Category, string> = {
 
 const LANGUAGES = [
   "English",
+  "Norwegian (Bokmål)",
+  "Norwegian (Nynorsk)",
   "Norwegian",
   "Spanish",
   "French",
@@ -712,7 +713,13 @@ function ChapterView({
   onAutoPlaceVisuals,
   onBatchGenerateVisuals,
   isAutoPlacingVisuals,
-  isBatchGeneratingVisuals
+  isBatchGeneratingVisuals,
+  maxVisualsPerChapter = 2,
+  onChangeMaxVisualsPerChapter,
+  onTrimAllChaptersVisuals,
+  onAutoLayoutChapter,
+  onAutoLayoutAllChapters,
+  lockedRefCount = 0
 }: { 
   chapter: Chapter, 
   onContentChange: (c: string) => void, 
@@ -727,18 +734,32 @@ function ChapterView({
   onAutoPlaceVisuals?: () => void,
   onBatchGenerateVisuals?: () => void,
   isAutoPlacingVisuals?: boolean,
-  isBatchGeneratingVisuals?: boolean
+  isBatchGeneratingVisuals?: boolean,
+  maxVisualsPerChapter?: number,
+  onChangeMaxVisualsPerChapter?: (val: number) => void,
+  onTrimAllChaptersVisuals?: () => void,
+  onAutoLayoutChapter?: () => void,
+  onAutoLayoutAllChapters?: () => void,
+  lockedRefCount?: number
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const isAuthorPage = chapter.title.toLowerCase().includes('about the author');
 
-  // Normalize bracketed tags [IMAGE: ...], [VISUAL: ...], [ILLUSTRATION: ...], [FIGURE: ...] into markdown image placeholders
+  // Normalize bracketed tags [IMAGE: ...], [VISUAL: ...], [ILLUSTRATION: ...], [ILLUSTRASJON: ...], [BILDE: ...], [FIGURE: ...] into markdown image placeholders
+  // Also number [NY SIDE] markers in preview so each divider has independent Move Up / Move Down / Remove controls
   const renderedContent = useMemo(() => {
     if (!chapter.content) return '';
-    return chapter.content.replace(/\[(?:IMAGE|ILLUSTRATION|VISUAL|FIGURE):\s*([^\]]+)\]/gi, (_, desc) => {
-      const phId = 'ph_' + desc.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 30);
-      return `![${desc.trim()}](placeholder:${phId})`;
-    });
+    let pageBreakCounter = 0;
+    return chapter.content
+      .replace(/!\((?:placeholder|asset):[^)]*\)/gi, '')
+      .replace(/\[(?:IMAGE|ILLUSTRATION|ILLUSTRASJON|BILDE|VISUAL|FIGURE):\s*([^\]]+)\]/gi, (_, desc) => {
+        const phId = 'ph_' + desc.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 30);
+        return `![${desc.trim()}](placeholder:${phId})`;
+      })
+      .replace(/(?:^|\n)\s*(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)\s*(?=\n|$)/gi, () => {
+        const idx = pageBreakCounter++;
+        return `\n\n[NY SIDE #${idx}]\n\n`;
+      });
   }, [chapter.content]);
 
   const report = useMemo(() => analyzeAiScore(chapter.content), [chapter.content]);
@@ -793,30 +814,113 @@ function ChapterView({
            >
              Edit Markdown
            </button>
+           <button
+             type="button"
+             onClick={() => {
+               const normalized = (chapter.content || '').replace(/\r\n/g, '\n');
+               const blocks = normalized.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+               if (blocks.length >= 2) {
+                 const insertAt = Math.min(2, blocks.length);
+                 blocks.splice(insertAt, 0, '[NY SIDE]');
+                 onContentChange(blocks.join('\n\n'));
+               } else {
+                 onContentChange((normalized.trim() ? normalized.trim() + '\n\n' : '') + '[NY SIDE]');
+               }
+             }}
+             className="flex-1 sm:flex-none px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 transition-all cursor-pointer"
+             title="Sett inn et manuelt sideskift ([NY SIDE]) — kan flyttes opp og ned mellom avsnittene"
+           >
+             📄 + Ny side
+           </button>
+           {onAutoLayoutChapter && (
+             <div className="inline-flex items-center rounded-lg border border-emerald-300 bg-emerald-50 overflow-hidden shadow-2xs">
+               <button
+                 type="button"
+                 onClick={onAutoLayoutChapter}
+                 className="px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors cursor-pointer"
+                 title="Fordel tekst og illustrasjoner automatisk på balanserte sider i dette kapittelet (kan redigeres manuelt etterpå)"
+               >
+                 📐 Auto-Layout
+               </button>
+               {onAutoLayoutAllChapters && (
+                 <button
+                   type="button"
+                   onClick={onAutoLayoutAllChapters}
+                   className="px-2 py-1.5 text-[11px] font-extrabold text-emerald-800 hover:bg-emerald-200/70 border-l border-emerald-300 transition-colors cursor-pointer"
+                   title="Kjør Auto-Layout på ALLE kapitler i hele boka (kan justeres manuelt etterpå)"
+                 >
+                   Alle kap.
+                 </button>
+               )}
+             </div>
+           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {onChangeMaxVisualsPerChapter && (
+            <div
+              className="flex items-center gap-1.5 bg-white border border-zinc-200 px-2.5 py-1 rounded-lg text-xs shadow-2xs"
+              title="Velg ønsket maks antall illustrasjoner per kapittel"
+            >
+              <span className="text-[11px] font-semibold text-zinc-500">Bilder/kap:</span>
+              <select
+                value={maxVisualsPerChapter}
+                onChange={(e) => onChangeMaxVisualsPerChapter(Number(e.target.value))}
+                className="text-xs font-extrabold text-amber-800 bg-transparent focus:outline-none cursor-pointer"
+              >
+                <option value={1}>1</option>
+                <option value={2}>2</option>
+                <option value={3}>3</option>
+                <option value={4}>4</option>
+              </select>
+              {onTrimAllChaptersVisuals && (
+                <button
+                  type="button"
+                  onClick={onTrimAllChaptersVisuals}
+                  className="ml-1 pl-2 border-l border-zinc-200 text-[11px] font-bold text-amber-700 hover:text-amber-900 cursor-pointer whitespace-nowrap"
+                  title={`Fjern overflødige ugenererte bilde-forslag i ALLE kapitler slik at maks ${maxVisualsPerChapter} står igjen per kapittel`}
+                >
+                  ✂️ Begrens alle
+                </button>
+              )}
+            </div>
+          )}
           {onAutoPlaceVisuals && (
             <button
               onClick={onAutoPlaceVisuals}
               disabled={isAutoPlacingVisuals}
               className="flex-1 sm:flex-none justify-center items-center gap-1.5 bg-gradient-to-r from-amber-50 to-orange-50 hover:from-amber-100 hover:to-orange-100 text-amber-900 border border-amber-300 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer disabled:opacity-50"
-              title="Have AI scan the chapter to determine 1-3 strategic locations and insert visual placeholders"
+              title={`La AI plassere opptil ${maxVisualsPerChapter} illustrasjon(er) i dette kapittelet`}
             >
               {isAutoPlacingVisuals ? <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-600" /> : <Sparkles className="w-3.5 h-3.5 text-amber-600" />}
-              <span>{isAutoPlacingVisuals ? 'Placing Markers...' : '🪄 AI Auto-Place Visuals'}</span>
+              <span>{isAutoPlacingVisuals ? 'Placing Markers...' : `🪄 AI Auto-Place (${maxVisualsPerChapter})`}</span>
             </button>
           )}
           {onIllustrate && (
             <button
               onClick={onIllustrate}
               className="flex-1 sm:flex-none justify-center items-center gap-1.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all shadow-sm cursor-pointer"
-              title="Open Visual Designer Studio to design custom chapter graphics and blueprints"
+              title="Åpne Visual Designer Studio og Character Bible for å låse karakterer og stil"
             >
               <Palette className="w-3.5 h-3.5 text-yellow-200" />
               <span>Visual Studio</span>
             </button>
           )}
+          <span
+            onClick={onIllustrate}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+              lockedRefCount > 0
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                : 'bg-zinc-50 text-zinc-600 border-zinc-200 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 cursor-pointer'
+            }`}
+            title={
+              lockedRefCount > 0
+                ? `${lockedRefCount} bilde(r) er låst som visuell karakter-referanse for alle nye illustrasjoner. Klikk 📌 på et bilde i manuset for å endre.`
+                : 'Ingen visuell karakter-referanse låst ennå. Generer første illustrasjon og klikk 📌 Lås som karakter-ref, eller åpne Visual Studio → Character Bible.'
+            }
+          >
+            {lockedRefCount > 0 ? `🔒 Karakter-lås: ${lockedRefCount}/3` : '🔓 Karakter-lås: 0/3'}
+          </span>
           {onShowVersionHistory && (
             <button
               onClick={onShowVersionHistory}
@@ -895,7 +999,14 @@ function ChapterView({
           />
         ) : (
           <div className="p-4 sm:p-8 prose prose-zinc max-w-none prose-sm sm:prose-base">
-            <Markdown components={components}>{renderedContent}</Markdown>
+            <Markdown
+              components={components}
+              urlTransform={(url) =>
+                /^(?:asset:|placeholder:|data:image\/|https?:|mailto:|\/|#)/i.test(url) ? url : ''
+              }
+            >
+              {renderedContent}
+            </Markdown>
           </div>
         )}
       </div>
@@ -1298,8 +1409,7 @@ export default function App() {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
-  const [isAdminPayPalModalOpen, setIsAdminPayPalModalOpen] = useState(false);
+  // Auth & BYOK User Settings state
   const [isUserSettingsOpen, setIsUserSettingsOpen] = useState(false);
   const [isSupportAssistantOpen, setIsSupportAssistantOpen] = useState(false);
 
@@ -1352,6 +1462,63 @@ export default function App() {
   // Visual Designer & Illustration Pipeline (Character Bible & Chapter Illustrations)
   const [characterBible, setCharacterBible] = useState<CharacterProfile[]>([]);
   const [chapterIllustrations, setChapterIllustrations] = useState<ChapterIllustration[]>([]);
+  const [lockedReferenceIds, setLockedReferenceIds] = useState<string[]>([]);
+  const [maxVisualsPerChapter, setMaxVisualsPerChapter] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('manus_max_visuals_per_chapter'));
+    return saved >= 1 && saved <= 4 ? saved : 2;
+  });
+
+  const handleChangeMaxVisualsPerChapter = (n: number) => {
+    const clamped = Math.max(1, Math.min(4, n));
+    setMaxVisualsPerChapter(clamped);
+    try {
+      localStorage.setItem('manus_max_visuals_per_chapter', String(clamped));
+    } catch {}
+  };
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`manus_char_refs_${projectId}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) setLockedReferenceIds(parsed);
+      } else {
+        setLockedReferenceIds([]);
+      }
+    } catch {
+      setLockedReferenceIds([]);
+    }
+  }, [projectId]);
+
+  const toggleLockCharacterReference = (refKey: string) => {
+    if (!refKey) return;
+    setLockedReferenceIds(prev => {
+      const exists = prev.includes(refKey);
+      const next = exists ? prev.filter(id => id !== refKey) : [refKey, ...prev].slice(0, 3);
+      try {
+        localStorage.setItem(`manus_char_refs_${projectId}`, JSON.stringify(next));
+      } catch {}
+      setHistoryNotice(
+        exists
+          ? 'Karakter-referanse låst opp.'
+          : `🔒 Låst som visuell karakter- og stilreferanse (${next.length}/3) — alle nye illustrasjoner beholder nå samme utseende, klær og sko!`
+      );
+      setTimeout(() => setHistoryNotice(null), 4000);
+      return next;
+    });
+  };
+
+  const getActiveReferenceImages = (): string[] => {
+    const imgs: string[] = [];
+    for (const refId of lockedReferenceIds) {
+      const ill = chapterIllustrations.find(i => i.id === refId);
+      const url = ill?.imageUrl || imageBag[refId];
+      if (url && url.startsWith('data:image/') && !url.startsWith('data:image/svg')) {
+        imgs.push(url);
+      }
+    }
+    return imgs.slice(0, 3);
+  };
   const [isBatchGeneratingVisuals, setIsBatchGeneratingVisuals] = useState<boolean>(false);
   const [isAutoPlacingVisuals, setIsAutoPlacingVisuals] = useState<boolean>(false);
 
@@ -1825,7 +1992,8 @@ export default function App() {
           console.warn("Could not load user profile:", e);
         }
         const conf = await getUserSettings();
-        if (conf?.customApiKey) setCustomApiKey(conf.customApiKey);
+        const localKey = localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key');
+        if (!localKey && conf?.customApiKey) setCustomApiKey(conf.customApiKey);
         if (conf?.prompts) {
           setCategoryPrompts(prev => ({ ...prev, ...conf.prompts }));
         }
@@ -2268,21 +2436,29 @@ export default function App() {
       
       const urls = sourceUrls.split(',').map(u => u.trim()).filter(u => u.startsWith('http'));
       if (urls.length > 0) {
-        setGeneratingStep('Fetching URLs...');
-        for (const url of urls) {
-          try {
-            const res = await fetch('/api/fetch-url', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ url })
-            });
-            const data = await res.json();
-            if (data.text) {
-              context += `\n\n--- Content from URL: ${url} ---\n${data.text}`;
+        const isLocalDev = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+        if (isLocalDev) {
+          setGeneratingStep('Fetching URLs...');
+          for (const url of urls) {
+            try {
+              const res = await fetch('/api/fetch-url', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url })
+              });
+              const contentType = res.headers.get('content-type') || '';
+              if (res.ok && contentType.includes('application/json')) {
+                const data = await res.json();
+                if (data.text) {
+                  context += `\n\n--- Content from URL: ${url} ---\n${data.text}`;
+                }
+              }
+            } catch (e) {
+              console.warn("Failed to fetch url", url, e);
             }
-          } catch(e) {
-            console.error("Failed to fetch url", url);
           }
+        } else {
+          context += `\n\n--- Reference URLs Provided by Author ---\n${urls.join('\n')}`;
         }
       }
 
@@ -2677,31 +2853,48 @@ export default function App() {
         const ph = placeholders[i];
         setHistoryNotice(`Generating visual ${i + 1} of ${placeholders.length}: "${ph.description.slice(0, 30)}..."`);
         let b64 = '';
+        // Extract exact surrounding manuscript paragraph so each batch illustration matches its own scene
+        const rawIdx = currentContent.indexOf(ph.rawMatch);
+        const surroundingExcerpt = rawIdx >= 0
+          ? currentContent
+              .slice(Math.max(0, rawIdx - 350), Math.min(currentContent.length, rawIdx + ph.rawMatch.length + 650))
+              .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+          : '';
+        const scenePromptWithContext = surroundingExcerpt
+          ? `${ph.description}\n\nEXACT MANUSCRIPT SCENE CONTEXT (illustrate this exact moment faithfully): "${surroundingExcerpt}"`
+          : (ph.description || 'Story scene illustration');
+
         try {
           b64 = await generateSceneIllustrationWithNanoBanana({
-            scenePrompt: ph.description || 'Technical Diagram',
+            scenePrompt: scenePromptWithContext,
             chapterTitle: targetChapter.title,
             colorMode: 'color',
-            artStyle: isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration',
+            artStyle: isGuides ? 'Modern Tech & SaaS Vector' : 'Storybook Watercolor & Digital Illustration',
             aspectRatio: isGuides ? '16:9' : '4:3',
+            charactersInScene: characterBible,
+            referenceImages: getActiveReferenceImages(),
             bookCategory: category,
             apiKey: customApiKey
           });
-        } catch (itemErr) {
-          console.warn("Item generation fallback applied:", itemErr);
-          b64 = generateProceduralSceneSvg(ph.description || 'Technical Diagram', 'color', isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration', [], category);
+        } catch (itemErr: any) {
+          console.error("Visual generation failed:", itemErr);
+          setHistoryNotice(itemErr?.message || "Image generation failed — check your OpenAI or Gemini API key in User Settings.");
+          continue;
         }
 
         if (b64) {
-          const newId = 'illus_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+          const newId = 'illus_' + Date.now() + '_' + i + '_' + Math.random().toString(36).substring(2, 7);
+          const cleanDescForMd = (ph.description || 'Illustration').replace(/[\[\]\r\n()]+/g, ' ').replace(/\s+/g, ' ').trim();
           const newIll: ChapterIllustration = {
             id: newId,
             chapterId: targetChapter.id,
-            sceneTitle: ph.description.slice(0, 50),
+            sceneTitle: cleanDescForMd.slice(0, 50),
             prompt: ph.description,
             imageUrl: b64,
             colorMode: 'color',
-            artStyle: isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration',
+            artStyle: isGuides ? 'Modern Tech & SaaS Vector' : 'Storybook Watercolor & Digital Illustration',
             aspectRatio: isGuides ? '16:9' : '4:3',
             characterNamesUsed: [],
             createdAt: Date.now(),
@@ -2711,13 +2904,10 @@ export default function App() {
 
           setImageBag(prev => ({
             ...prev,
-            [newId]: b64,
-            [ph.description]: b64,
-            [ph.placeholderId]: b64,
-            [ph.rawMatch]: b64
+            [newId]: b64
           }));
 
-          currentContent = currentContent.replace(ph.rawMatch, `![${ph.description}](asset:${newId})`);
+          currentContent = currentContent.replace(ph.rawMatch, `![${cleanDescForMd}](asset:${newId})`);
         }
       }
 
@@ -2736,9 +2926,305 @@ export default function App() {
     }
   };
 
+  const trimChapterPlaceholdersToMax = (
+    content: string,
+    maxPerChapter: number,
+    includeRendered: boolean = false
+  ): { updatedContent: string; removedCount: number; renderedCount: number } => {
+    if (!content) return { updatedContent: content, removedCount: 0, renderedCount: 0 };
+
+    const allVisualRegex = /!\[[^\]]*\]\([^)]*\)|\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):[^\]]+\]/gi;
+    const allMatches: { index: number; length: number; raw: string; isRendered: boolean; isLockedRef: boolean }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = allVisualRegex.exec(content)) !== null) {
+      const raw = m[0];
+      const assetMatch = raw.match(/\]\(asset:([^)]+)\)/i);
+      const isDataOrHttp = /\]\((?:data:image\/|https?:\/\/)/i.test(raw);
+      let isRendered = false;
+      let isLockedRef = false;
+      if (assetMatch) {
+        const aId = assetMatch[1].trim();
+        const hasImg = Boolean(imageBag[aId] || chapterIllustrations.some(i => i.id === aId && i.imageUrl));
+        isRendered = hasImg;
+        isLockedRef = lockedReferenceIds.includes(aId);
+      } else if (isDataOrHttp) {
+        isRendered = true;
+      }
+      allMatches.push({ index: m.index, length: raw.length, raw, isRendered, isLockedRef });
+    }
+
+    const renderedMatches = allMatches.filter(x => x.isRendered);
+    const unrenderedMatches = allMatches.filter(x => !x.isRendered);
+
+    if (!includeRendered) {
+      const allowedPlaceholders = Math.max(0, maxPerChapter - renderedMatches.length);
+      if (unrenderedMatches.length <= allowedPlaceholders) {
+        return { updatedContent: content, removedCount: 0, renderedCount: renderedMatches.length };
+      }
+
+      const keepSet = new Set<number>();
+      for (let i = 0; i < allowedPlaceholders; i++) {
+        keepSet.add(Math.floor((i * unrenderedMatches.length) / allowedPlaceholders));
+      }
+
+      const toRemove = unrenderedMatches.filter((_, idx) => !keepSet.has(idx));
+      toRemove.sort((a, b) => b.index - a.index);
+
+      let updated = content;
+      for (const item of toRemove) {
+        updated = updated.slice(0, item.index) + updated.slice(item.index + item.length);
+      }
+      updated = updated.replace(/\n{3,}/g, '\n\n').trim();
+      return { updatedContent: updated, removedCount: toRemove.length, renderedCount: renderedMatches.length };
+    }
+
+    // includeRendered === true: trim total visuals (unrendered + rendered) down to maxPerChapter, preserving locked character refs
+    if (allMatches.length <= maxPerChapter) {
+      return { updatedContent: content, removedCount: 0, renderedCount: renderedMatches.length };
+    }
+
+    const keepIndices = new Set<number>();
+    // Always keep locked character reference images first (up to maxPerChapter)
+    allMatches.forEach((item, idx) => {
+      if (item.isLockedRef && keepIndices.size < maxPerChapter) {
+        keepIndices.add(idx);
+      }
+    });
+    // Then keep evenly spaced items until we reach maxPerChapter
+    const remainingSlots = maxPerChapter - keepIndices.size;
+    if (remainingSlots > 0) {
+      const candidates = allMatches.map((_, idx) => idx).filter(idx => !keepIndices.has(idx));
+      for (let i = 0; i < remainingSlots && i < candidates.length; i++) {
+        const pick = candidates[Math.floor((i * candidates.length) / remainingSlots)];
+        keepIndices.add(pick);
+      }
+    }
+
+    const toRemove = allMatches.filter((_, idx) => !keepIndices.has(idx));
+    toRemove.sort((a, b) => b.index - a.index);
+    let updated = content;
+    for (const item of toRemove) {
+      updated = updated.slice(0, item.index) + updated.slice(item.index + item.length);
+    }
+    updated = updated.replace(/\n{3,}/g, '\n\n').trim();
+    return { updatedContent: updated, removedCount: toRemove.length, renderedCount: renderedMatches.length };
+  };
+
+  const autoLayoutChapterContent = (content: string, trimSizeStr?: string): { content: string; pageCount: number } => {
+    if (!content || !content.trim()) return { content, pageCount: 0 };
+
+    // 1. Trim-size-aware character budgets (Landscape/Large fits more cleanly than Pocket)
+    const trimMatch = (trimSizeStr || bookDetails.trimSize || '10x8').match(/([\d.]+)\s*x\s*([\d.]+)/i);
+    const w = trimMatch ? parseFloat(trimMatch[1]) || 6 : 6;
+    const h = trimMatch ? parseFloat(trimMatch[2]) || 9 : 9;
+    const area = w * h;
+    const maxTextOnlyChars = area >= 72 ? 1150 : area >= 52 ? 960 : 780;
+    const maxMixedTextChars = area >= 72 ? 540 : area >= 52 ? 420 : 320;
+
+    // 2. Strip old [NY SIDE] markers and isolate every image tag onto its own block
+    const cleaned = content
+      .replace(/\r\n/g, '\n')
+      .replace(/(?:^|\n)\s*(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)\s*(?=\n|$)/gi, '\n\n')
+      .replace(/([^\n])\n(!\[[^\]]*\]\([^)]*\))/gi, '$1\n\n$2')
+      .replace(/(!\[[^\]]*\]\([^)]*\))\n([^\n])/gi, '$1\n\n$2');
+
+    const blocks = cleaned.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+    if (blocks.length <= 1) return { content: cleaned.trim(), pageCount: 1 };
+
+    const isImgBlock = (b: string) => /^!\[[^\]]*\]\([^)]*\)$/.test(b);
+
+    // 3. Group into alternating tokens: text runs (string[]) and single images (string)
+    type Token = { kind: 'text'; paras: string[]; chars: number } | { kind: 'img'; raw: string };
+    const tokens: Token[] = [];
+    for (const b of blocks) {
+      if (isImgBlock(b)) {
+        tokens.push({ kind: 'img', raw: b });
+      } else {
+        const last = tokens[tokens.length - 1];
+        if (last && last.kind === 'text') {
+          last.paras.push(b);
+          last.chars += b.length;
+        } else {
+          tokens.push({ kind: 'text', paras: [b], chars: b.length });
+        }
+      }
+    }
+
+    // Helper: split a text run into EVENLY BALANCED pages (no 950 + 120 lopsided splits, and never orphan a short sound effect/lead-in!)
+    const splitTextEvenly = (paras: string[], maxChars: number): string[][] => {
+      const total = paras.reduce((sum, p) => sum + p.length, 0);
+      if (total <= maxChars || paras.length <= 1) return [paras];
+      const numPages = Math.ceil(total / maxChars);
+      const target = total / numPages;
+      const pages: string[][] = [];
+      let current: string[] = [];
+      let currentLen = 0;
+
+      for (let i = 0; i < paras.length; i++) {
+        const p = paras[i];
+        const remainingParas = paras.length - i;
+        const remainingPagesNeeded = numPages - pages.length;
+
+        if (current.length > 0 && remainingPagesNeeded > 1) {
+          const distIfBreak = Math.abs(currentLen - target);
+          const distIfKeep = Math.abs(currentLen + p.length - target);
+          const prevIsShortLeadIn = current[current.length - 1].length < 55;
+          const mustBreak = (currentLen + p.length > maxChars * 1.12) || (remainingParas === remainingPagesNeeded - 1);
+          const shouldBreak = !prevIsShortLeadIn && (distIfBreak <= distIfKeep) && currentLen >= maxChars * 0.45;
+          if (mustBreak || shouldBreak) {
+            pages.push(current);
+            current = [];
+            currentLen = 0;
+          }
+        }
+        current.push(p);
+        currentLen += p.length;
+      }
+      if (current.length > 0) pages.push(current);
+      return pages;
+    };
+
+    // 4. Build balanced pages with forward & backward lookahead around illustrations
+    const pages: string[][] = [];
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+
+      if (tok.kind === 'text') {
+        const nextTok = tokens[t + 1];
+        const balanced = splitTextEvenly(tok.paras, maxTextOnlyChars);
+        // If an image immediately follows AND the last balanced text chunk is short (<= maxMixedTextChars),
+        // pair that last text chunk + the image onto ONE balanced mixed page (text on top, big blended image below)!
+        if (nextTok && nextTok.kind === 'img') {
+          const lastChunk = balanced[balanced.length - 1];
+          const lastChunkChars = lastChunk.reduce((s, p) => s + p.length, 0);
+          if (lastChunkChars <= maxMixedTextChars) {
+            for (let k = 0; k < balanced.length - 1; k++) pages.push(balanced[k]);
+            pages.push([...lastChunk, nextTok.raw]);
+            t++; // consumed the following image
+            continue;
+          }
+        }
+        balanced.forEach(p => pages.push(p));
+      } else {
+        // Standalone image (wasn't already merged with preceding text):
+        // Look ahead! If the FOLLOWING text run is short (<= maxMixedTextChars, e.g. end-of-chapter closing!),
+        // pair image on top + short closing text below onto ONE page so we never create a tiny 2-line orphan page!
+        const nextTok = tokens[t + 1];
+        if (nextTok && nextTok.kind === 'text' && nextTok.chars <= maxMixedTextChars) {
+          pages.push([tok.raw, ...nextTok.paras]);
+          t++; // consumed the following short text
+        } else {
+          // Dedicated full-canvas illustration page (fills page minus clean uniform border!)
+          pages.push([tok.raw]);
+        }
+      }
+    }
+
+    // 5. Final anti-orphan pass: if the last two pages are both text-only and combined <= maxTextOnlyChars * 1.08, merge them!
+    if (pages.length >= 2) {
+      const lastP = pages[pages.length - 1];
+      const prevP = pages[pages.length - 2];
+      const lastHasImg = lastP.some(isImgBlock);
+      const prevHasImg = prevP.some(isImgBlock);
+      if (!lastHasImg && !prevHasImg) {
+        const combinedChars = [...prevP, ...lastP].reduce((s, p) => s + p.length, 0);
+        if (combinedChars <= maxTextOnlyChars * 1.08) {
+          pages[pages.length - 2] = [...prevP, ...lastP];
+          pages.pop();
+        }
+      }
+    }
+
+    return {
+      content: pages.map(p => p.join('\n\n')).join('\n\n[NY SIDE]\n\n'),
+      pageCount: pages.length
+    };
+  };
+
+  const handleAutoLayoutChapter = (chapterId: string) => {
+    const ch = chapters.find(c => c.id === chapterId);
+    if (!ch) return;
+    const { content: laidOut, pageCount } = autoLayoutChapterContent(ch.content, bookDetails.trimSize);
+    setChapters(prev => prev.map(c => c.id === chapterId ? { ...c, content: laidOut } : c));
+    pushHistorySnapshot(`Smart Auto-Layout applied to "${ch.title}"`);
+    setHistoryNotice(`📐 Smart Auto-Layout ferdig for «${ch.title}» (${pageCount} balanserte sider) — juster gjerne [NY SIDE] manuelt etterpå!`);
+    setTimeout(() => setHistoryNotice(null), 5000);
+  };
+
+  const handleAutoLayoutAllChapters = () => {
+    let totalPages = 0;
+    const laidOutChapters = chapters.map(ch => {
+      const res = autoLayoutChapterContent(ch.content, bookDetails.trimSize);
+      totalPages += res.pageCount;
+      return { ...ch, content: res.content };
+    });
+    setChapters(laidOutChapters);
+    pushHistorySnapshot(`Smart Auto-Layout applied to all ${chapters.length} chapters`);
+    setHistoryNotice(`📐 Smart Auto-Layout ferdig for alle ${chapters.length} kapitler (${totalPages} balanserte sider totalt, ingen halvtomme rest-sider)!`);
+    setTimeout(() => setHistoryNotice(null), 5500);
+  };
+
+  const handleTrimAllChaptersToMaxVisuals = () => {
+    let totalRemoved = 0;
+    let chaptersAffected = 0;
+    let chaptersWithExcessRendered = 0;
+
+    const updatedChapters = chapters.map(ch => {
+      const { updatedContent, removedCount, renderedCount } = trimChapterPlaceholdersToMax(ch.content, maxVisualsPerChapter, false);
+      if (renderedCount > maxVisualsPerChapter) chaptersWithExcessRendered++;
+      if (removedCount > 0) {
+        totalRemoved += removedCount;
+        chaptersAffected++;
+        return { ...ch, content: updatedContent };
+      }
+      return ch;
+    });
+
+    if (totalRemoved > 0) {
+      setChapters(updatedChapters);
+      pushHistorySnapshot(`Trimmed ${totalRemoved} excess visual placeholders across ${chaptersAffected} chapters (max ${maxVisualsPerChapter}/chapter)`);
+      setHistoryNotice(`✂️ Fjernet ${totalRemoved} ekstra bildeforslag i ${chaptersAffected} kapittel — nå maks ${maxVisualsPerChapter} per kapittel!`);
+    } else if (chaptersWithExcessRendered > 0) {
+      const ok = window.confirm(
+        `Det er ${chaptersWithExcessRendered} kapittel med flere enn ${maxVisualsPerChapter} allerede genererte bilder.\n\nVil du fjerne overflødige bilder slik at maks ${maxVisualsPerChapter} står igjen per kapittel? (Låste karakter-referanser beholdes.)`
+      );
+      if (ok) {
+        let removedRendered = 0;
+        let affectedRendered = 0;
+        const trimmedAll = chapters.map(ch => {
+          const res = trimChapterPlaceholdersToMax(ch.content, maxVisualsPerChapter, true);
+          if (res.removedCount > 0) {
+            removedRendered += res.removedCount;
+            affectedRendered++;
+            return { ...ch, content: res.updatedContent };
+          }
+          return ch;
+        });
+        if (removedRendered > 0) {
+          setChapters(trimmedAll);
+          pushHistorySnapshot(`Trimmed ${removedRendered} excess visuals across ${affectedRendered} chapters (max ${maxVisualsPerChapter}/chapter)`);
+          setHistoryNotice(`✂️ Fjernet ${removedRendered} ekstra bilder i ${affectedRendered} kapittel — nå maks ${maxVisualsPerChapter} per kapittel!`);
+        }
+      }
+    } else {
+      setHistoryNotice(`Alle kapitler har allerede maks ${maxVisualsPerChapter} bilder.`);
+    }
+    setTimeout(() => setHistoryNotice(null), 5000);
+  };
+
   const handleAutoPlaceVisuals = async (chapterId: string) => {
     const targetChapter = chapters.find(c => c.id === chapterId);
     if (!targetChapter) return;
+
+    // If this chapter already has MORE unrendered placeholders than the chosen limit, trim them evenly first
+    const trimResult = trimChapterPlaceholdersToMax(targetChapter.content, maxVisualsPerChapter);
+    if (trimResult.removedCount > 0) {
+      setChapters(prev => prev.map(c => c.id === chapterId ? { ...c, content: trimResult.updatedContent } : c));
+      pushHistorySnapshot(`Trimmed chapter visuals down to ${maxVisualsPerChapter}`);
+      setHistoryNotice(`✂️ Trimmet kapittelet med ${trimResult.removedCount} bilde-forslag (nå maks ${maxVisualsPerChapter} i dette kapittelet).`);
+      setTimeout(() => setHistoryNotice(null), 4500);
+      return;
+    }
 
     setIsAutoPlacingVisuals(true);
     setHistoryNotice("AI analyzing chapter to identify optimal visual placements...");
@@ -2747,14 +3233,15 @@ export default function App() {
         targetChapter.content,
         targetChapter.title,
         category,
-        customApiKey
+        customApiKey,
+        maxVisualsPerChapter
       );
       if (result.newPlaceholdersCount > 0) {
         setChapters(prev => prev.map(c => c.id === chapterId ? { ...c, content: result.updatedContent } : c));
         pushHistorySnapshot(`AI placed ${result.newPlaceholdersCount} visual placeholders in chapter`);
         setHistoryNotice(`AI identified and placed ${result.newPlaceholdersCount} visual moments! Click "Auto-Generate All" to render them.`);
       } else {
-        alert("AI analyzed the manuscript but did not find clear anchor points to place visuals, or the chapter text is very short.");
+        setHistoryNotice(`Kapittelet har allerede ${maxVisualsPerChapter} bilde(r). Øk "Bilder/kap" hvis du vil ha flere.`);
       }
     } catch (err: any) {
       console.error(err);
@@ -2773,7 +3260,8 @@ export default function App() {
     await new Promise(resolve => setTimeout(resolve, 100));
     
     try {
-      await exportToDocx(bookDetails, chapters, assets.coverUrl);
+      const enrichedBookDetails = { ...bookDetails, chapterIllustrations } as any;
+      await exportToDocx(enrichedBookDetails, chapters, assets.coverUrl);
     } catch (e: any) {
       console.error(e);
       alert("DOCX export failed: " + e.message);
@@ -2790,7 +3278,8 @@ export default function App() {
     await new Promise(resolve => setTimeout(resolve, 100));
     
     try {
-      await exportEpubManuscript(bookDetails, chapters, assets.coverUrl);
+      const enrichedBookDetails = { ...bookDetails, chapterIllustrations } as any;
+      await exportEpubManuscript(enrichedBookDetails, chapters, assets.coverUrl);
     } catch (e: any) {
       console.error(e);
       alert("EPUB export failed: " + e.message);
@@ -2828,16 +3317,55 @@ export default function App() {
     const subtitle = bookDetails.subtitle || assets.metadata?.subtitle || '';
     const currentYear = new Date().getFullYear();
 
+    // Language localization for PDF front-matter
+    const langLower = (bookDetails.language || '').toLowerCase();
+    const isNorwegian = langLower.startsWith('norwegian') || langLower.includes('norsk') || langLower.includes('bokmål') || langLower.includes('nynorsk');
+    const isNynorsk = langLower.includes('nynorsk');
+    const pdfLabels = isNorwegian
+      ? {
+          htmlLang: isNynorsk ? 'nn' : 'nb',
+          contents: isNynorsk ? 'Innhald' : 'Innhold',
+          chapterWord: 'Kapittel',
+          copyrightBy: `Opphavsrett © ${currentYear} av ${author}`,
+          rightsText: isNynorsk
+            ? 'Alle rettar reserverte. Ingen del av denne publikasjonen kan reproduserast, distribuerast eller overførast i nokon form eller på nokon måte utan skriftleg løyve frå utgjevaren, med unntak av korte sitat i omtalar og annan ikkje-kommersiell bruk tillate etter åndsverklova.'
+            : 'Alle rettigheter forbeholdt. Ingen del av denne publikasjonen kan reproduseres, distribueres eller overføres i noen form eller på noen måte uten skriftlig tillatelse fra utgiveren, med unntak av korte sitater i anmeldelser og annen ikke-kommersiell bruk tillatt etter åndsverkloven.',
+          priceLabel: 'Veiledende pris:',
+          firstPrinting: isNynorsk ? `Første opplag, ${currentYear}` : `Første opplag, ${currentYear}`,
+          aboutAuthor: isNynorsk ? 'Om forfattaren' : 'Om forfatteren'
+        }
+      : {
+          htmlLang: 'en',
+          contents: 'Contents',
+          chapterWord: 'Chapter',
+          copyrightBy: `Copyright © ${currentYear} by ${author}`,
+          rightsText: 'All rights reserved. No part of this publication may be reproduced, distributed, or transmitted in any form or by any means, including photocopying, recording, or other electronic or mechanical methods, without the prior written permission of the publisher, except in the case of brief quotations embodied in critical reviews and certain other noncommercial uses permitted by copyright law.',
+          priceLabel: 'Suggested Retail Price:',
+          firstPrinting: `First Printing, ${currentYear}`,
+          aboutAuthor: 'About the Author'
+        };
+
+    // Parse chosen trimSize (supports Landscape e.g. 10x8, 11x8.5, Square 8.5x8.5, and Portrait 6x9, 8.5x11)
+    const rawTrim = (bookDetails.trimSize || (category === 'children_stories' ? '10x8' : '6x9')).trim();
+    const trimMatch = rawTrim.match(/([\d.]+)\s*x\s*([\d.]+)/i);
+    const trimW = trimMatch ? parseFloat(trimMatch[1]) || 6 : 6;
+    const trimH = trimMatch ? parseFloat(trimMatch[2]) || 9 : 9;
+    const isLandscape = trimW > trimH;
+    const isSquare = Math.abs(trimW - trimH) < 0.2;
+
     const getCleanChapterTitle = (rawTitle: string, index: number) => {
-      if (!rawTitle) return `Chapter ${index}`;
-      const trimmed = rawTitle.trim();
+      if (!rawTitle) return `${pdfLabels.chapterWord} ${index}`;
+      const trimmed = rawTitle.trim().replace(/^Scene\s+\d+:\s*/i, '');
       const lower = trimmed.toLowerCase();
       
       if (
         lower.startsWith('about the author') ||
+        lower.startsWith('om forfatteren') ||
         lower.startsWith('table of contents') ||
         lower.startsWith('contents') ||
+        lower.startsWith('innhold') ||
         lower.startsWith('introduction') ||
+        lower.startsWith('forord') ||
         lower.startsWith('foreword') ||
         lower.startsWith('preface') ||
         lower.startsWith('prologue') ||
@@ -2847,11 +3375,11 @@ export default function App() {
         return trimmed;
       }
       
-      if (/^chapter\s+\d+/i.test(trimmed)) {
+      if (/^(?:chapter|kapittel)\s+\d+/i.test(trimmed)) {
         return trimmed;
       }
       
-      return `Chapter ${index}: ${trimmed}`;
+      return trimmed;
     };
 
     const formatContentToBookHtml = (content: string) => {
@@ -2930,12 +3458,18 @@ export default function App() {
         return `\n\n__QUOTE_BLOCK_${index}__\n\n`;
       });
 
-      // 4. Handle Image tags / empty placeholders like ![alt]() or ![alt](url)
+      // 4. Handle Image tags / asset references / placeholders like ![alt](asset:id) or ![alt](url)
       html = html.replace(/!\[(.*?)\]\((.*?)\)/g, (_, alt, url) => {
         const cleanUrl = url ? url.trim() : '';
         const cleanAlt = alt ? alt.trim() : '';
-        if (cleanUrl.startsWith('data:') || cleanUrl.startsWith('http')) {
-          return `<figure class="ch-figure"><img src="${cleanUrl}" alt="${cleanAlt}" /><figcaption>${cleanAlt}</figcaption></figure>`;
+        let resolvedUrl = cleanUrl;
+        if (cleanUrl.startsWith('asset:')) {
+          const aId = cleanUrl.replace(/^asset:/i, '').trim();
+          const matchedIll = chapterIllustrations.find(i => i.id === aId);
+          resolvedUrl = matchedIll?.imageUrl || imageBag[aId] || '';
+        }
+        if (resolvedUrl.startsWith('data:') || resolvedUrl.startsWith('http')) {
+          return `<figure class="ch-figure" style="page-break-inside:avoid;margin:1.5em auto;text-align:center;"><img src="${resolvedUrl}" alt="${cleanAlt}" style="max-width:100%;max-height:420px;object-fit:contain;border-radius:10px;display:block;margin:0 auto;" />${cleanAlt ? `<figcaption style="font-size:0.85em;color:#555;margin-top:0.5em;font-style:italic;">${cleanAlt}</figcaption>` : ''}</figure>`;
         }
         if (cleanAlt) {
           return `<div class="ch-illustration-box">🖼️ <strong>Visual Concept:</strong> ${cleanAlt}</div>`;
@@ -2970,6 +3504,11 @@ export default function App() {
         if (trimmed.startsWith('__QUOTE_BLOCK_') && trimmed.endsWith('__')) {
           const idx = parseInt(trimmed.replace('__QUOTE_BLOCK_', '').replace('__', ''), 10);
           return quoteBlocks[idx] || '';
+        }
+
+        // Manual Page Break ([NY SIDE] / [PAGEBREAK] / <!-- pagebreak -->)
+        if (/^(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)$/i.test(trimmed)) {
+          return `<div class="manual-page-break" style="page-break-before:always;break-before:page;height:0;margin:0;padding:0;"></div>`;
         }
 
         // Headings
@@ -3047,15 +3586,46 @@ export default function App() {
     };
 
     const htmlContent = `<!DOCTYPE html>
-<html lang="en">
+<html lang="${pdfLabels.htmlLang}">
 <head>
   <meta charset="utf-8">
   <title>${title} — Formatted Manuscript Interior PDF</title>
-  <style>
+  <style id="dynamic-page-style">
     @page {
-      size: 6in 9in;
-      margin: 0.75in 0.65in 0.75in 0.75in;
+      size: ${trimW}in ${trimH}in;
+      margin: ${isLandscape ? '0.55in 0.65in' : isSquare ? '0.6in 0.65in' : '0.75in 0.65in 0.75in 0.75in'};
     }
+    .manuscript-paper {
+      max-width: ${trimW}in !important;
+    }
+    .ch-figure img {
+      max-height: ${isLandscape ? '4.8in' : isSquare ? '4.5in' : '4.6in'} !important;
+      mix-blend-mode: multiply;
+      -webkit-mask-image: radial-gradient(ellipse 95% 95% at 50% 50%, #000 84%, transparent 100%);
+      mask-image: radial-gradient(ellipse 95% 95% at 50% 50%, #000 84%, transparent 100%);
+    }
+    body.compact-storybook .chapter-block {
+      page-break-before: auto !important;
+      break-before: auto !important;
+      margin-top: 1.8em;
+    }
+    body.compact-storybook .chapter-block:first-of-type {
+      page-break-before: always !important;
+      break-before: page !important;
+      margin-top: 0;
+    }
+    body.compact-storybook .chapter-heading-container {
+      padding-top: 0.15in !important;
+      margin-bottom: 0.22in !important;
+      text-align: left !important;
+      border-bottom: 1.5px solid #e2e8f0;
+      padding-bottom: 8px;
+    }
+    body.compact-storybook .chapter-main-title {
+      font-size: 16pt !important;
+    }
+  </style>
+  <style>
     @media print {
       body {
         -webkit-print-color-adjust: exact;
@@ -3438,19 +4008,31 @@ export default function App() {
     }
   </style>
 </head>
-<body>
+<body class="${category === 'children_stories' ? 'compact-storybook' : ''}">
   <div class="print-banner no-print">
     <div>
       <div style="font-weight: 700; font-size: 15px;">Print Ready Manuscript PDF Export</div>
-      <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">
-        Formatted 6x9 Trade Paperback Interior. Select "Save as PDF" in print settings.
+      <div id="formatSummaryText" style="font-size: 12px; color: #94a3b8; margin-top: 2px;">
+        Format: ${trimW}" × ${trimH}" ${isLandscape ? '(Liggende / Landscape)' : isSquare ? '(Kvadratisk / Square)' : '(Stående / Portrait)'} — velg «Lagre som PDF» i utskriftsdialogen.
       </div>
     </div>
     
-    <div style="display: flex; align-items: center; gap: 16px;">
+    <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+      <select id="pdfTrimSelect" onchange="changePdfTrim(this.value)" style="background:#1e293b;color:#fff;border:1px solid #475569;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;">
+        <option value="10x8" ${rawTrim === '10x8' ? 'selected' : ''}>10" × 8" — Liggende barnebok</option>
+        <option value="11x8.5" ${rawTrim === '11x8.5' ? 'selected' : ''}>11" × 8.5" — Bred liggende</option>
+        <option value="8.5x8.5" ${rawTrim === '8.5x8.5' ? 'selected' : ''}>8.5" × 8.5" — Kvadratisk bildebok</option>
+        <option value="8.5x11" ${rawTrim === '8.5x11' ? 'selected' : ''}>8.5" × 11" — Stående bildebok</option>
+        <option value="6x9" ${rawTrim === '6x9' ? 'selected' : ''}>6" × 9" — Standard roman</option>
+        <option value="5x8" ${rawTrim === '5x8' ? 'selected' : ''}>5" × 8" — Pocket</option>
+      </select>
+      <label class="link-option-label" title="Unngå egne tomme kapittelsider og reduser totalt sideantall">
+        <input type="checkbox" id="compactFlowToggle" ${category === 'children_stories' ? 'checked' : ''} onchange="document.body.classList.toggle('compact-storybook', this.checked)" style="cursor: pointer; width: 15px; height: 15px;">
+        <span>Kompakt flyt (færre sider)</span>
+      </label>
       <label class="link-option-label">
-        <input type="checkbox" id="tocLinkToggle" ${pdfIncludeHyperlinks ? 'checked' : ''} onchange="toggleTocLinks(this.checked)" style="cursor: pointer; width: 16px; height: 16px;">
-        <span>Clickable TOC Links</span>
+        <input type="checkbox" id="tocLinkToggle" ${pdfIncludeHyperlinks ? 'checked' : ''} onchange="toggleTocLinks(this.checked)" style="cursor: pointer; width: 15px; height: 15px;">
+        <span>Clickable TOC</span>
       </label>
       <button class="print-btn" onclick="window.print()">
         🖨️ Save as PDF / Print
@@ -3468,22 +4050,23 @@ export default function App() {
 
     <!-- Copyright Page -->
     <div class="copyright-page">
-      <p>Copyright © ${currentYear} by ${author}</p>
-      <p>All rights reserved. No part of this publication may be reproduced, distributed, or transmitted in any form or by any means, including photocopying, recording, or other electronic or mechanical methods, without the prior written permission of the publisher, except in the case of brief quotations embodied in critical reviews and certain other noncommercial uses permitted by copyright law.</p>
-      ${bookDetails.pricing ? `<p style="margin-top: 1.5em;">Suggested Retail Price: ${bookDetails.pricing}</p>` : ''}
-      <p style="margin-top: 1.5em;">First Printing, ${currentYear}</p>
+      <p>${pdfLabels.copyrightBy}</p>
+      <p>${pdfLabels.rightsText}</p>
+      ${bookDetails.pricing ? `<p style="margin-top: 1.5em;">${pdfLabels.priceLabel} ${bookDetails.pricing}</p>` : ''}
+      <p style="margin-top: 1.5em;">${pdfLabels.firstPrinting}</p>
     </div>
 
     <!-- Table of Contents -->
     <div class="toc-page">
-      <div class="toc-header">Contents</div>
+      <div class="toc-header">${pdfLabels.contents}</div>
       ${contentChapters.map((ch, idx) => {
         const cleanTitle = getCleanChapterTitle(ch.title, idx + 1);
+        const tocEntry = /^(?:chapter|kapittel)\s+\d+/i.test(cleanTitle) ? cleanTitle : `${pdfLabels.chapterWord} ${idx + 1}: ${cleanTitle}`;
         const anchor = `chapter-${idx + 1}`;
         return `
           <div class="toc-row">
-            <span class="toc-title-slot" data-title="${cleanTitle.replace(/"/g, '&quot;')}" data-anchor="${anchor}">
-              ${pdfIncludeHyperlinks ? `<a href="#${anchor}" class="toc-title toc-link">${cleanTitle}</a>` : `<span class="toc-title">${cleanTitle}</span>`}
+            <span class="toc-title-slot" data-title="${tocEntry.replace(/"/g, '&quot;')}" data-anchor="${anchor}">
+              ${pdfIncludeHyperlinks ? `<a href="#${anchor}" class="toc-title toc-link">${tocEntry}</a>` : `<span class="toc-title">${tocEntry}</span>`}
             </span>
             <span class="toc-dots"></span>
           </div>
@@ -3494,11 +4077,11 @@ export default function App() {
     <!-- Chapter Interiors -->
     ${contentChapters.map((ch, idx) => {
       const cleanTitle = getCleanChapterTitle(ch.title, idx + 1);
-      const isNamedChapter = ch.title.toLowerCase().startsWith('chapter') || ch.title.toLowerCase().includes('author') || ch.title.toLowerCase().includes('introduction') || ch.title.toLowerCase().includes('prologue');
+      const isNamedChapter = /^(?:chapter|kapittel)\s+\d+/i.test(cleanTitle) || ch.title.toLowerCase().includes('author') || ch.title.toLowerCase().includes('forfatter') || ch.title.toLowerCase().includes('introduction') || ch.title.toLowerCase().includes('prologue');
       return `
         <div class="chapter-block" id="chapter-${idx + 1}">
           <div class="chapter-heading-container">
-            ${!isNamedChapter ? `<div class="chapter-number-label">Chapter ${idx + 1}</div>` : ''}
+            ${!isNamedChapter ? `<div class="chapter-number-label">${pdfLabels.chapterWord} ${idx + 1}</div>` : ''}
             <div class="chapter-main-title">${cleanTitle}</div>
           </div>
           <div class="chapter-body">
@@ -3512,7 +4095,7 @@ export default function App() {
     ${bookDetails.aboutAuthor ? `
       <div class="author-page" id="chapter-author">
         <div class="chapter-heading-container">
-          <div class="chapter-main-title">About the Author</div>
+          <div class="chapter-main-title">${pdfLabels.aboutAuthor}</div>
         </div>
         <div class="chapter-body">
           ${formatContentToBookHtml(bookDetails.aboutAuthor)}
@@ -3522,6 +4105,24 @@ export default function App() {
   </div>
 
   <script>
+    function changePdfTrim(val) {
+      var parts = val.split('x');
+      var w = parseFloat(parts[0]) || 6;
+      var h = parseFloat(parts[1]) || 9;
+      var isLand = w > h;
+      var isSq = Math.abs(w - h) < 0.2;
+      var margin = isLand ? '0.55in 0.65in' : isSq ? '0.6in 0.65in' : '0.75in 0.65in 0.75in 0.75in';
+      var imgH = isLand ? '4.6in' : isSq ? '4.2in' : '4.5in';
+      var styleEl = document.getElementById('dynamic-page-style');
+      if (styleEl) {
+        styleEl.textContent = '@page { size: ' + w + 'in ' + h + 'in; margin: ' + margin + '; } .manuscript-paper { max-width: ' + w + 'in !important; } .ch-figure img { max-height: ' + imgH + ' !important; }';
+      }
+      var summary = document.getElementById('formatSummaryText');
+      if (summary) {
+        summary.textContent = 'Format: ' + w + '" × ' + h + '" ' + (isLand ? '(Liggende / Landscape)' : isSq ? '(Kvadratisk / Square)' : '(Stående / Portrait)') + ' — velg «Lagre som PDF» i utskriftsdialogen.';
+      }
+    }
+
     function toggleTocLinks(enabled) {
       var slots = document.querySelectorAll('.toc-title-slot');
       slots.forEach(function(slot) {
@@ -3534,12 +4135,6 @@ export default function App() {
         }
       });
     }
-
-    window.onload = function() {
-      setTimeout(function() {
-        window.print();
-      }, 500);
-    };
   </script>
 </body>
 </html>`;
@@ -3556,7 +4151,8 @@ export default function App() {
     await new Promise(resolve => setTimeout(resolve, 100));
 
     try {
-      await exportPublishingZipBundle(bookDetails, chapters, assets);
+      const enrichedBookDetails = { ...bookDetails, chapterIllustrations } as any;
+      await exportPublishingZipBundle(enrichedBookDetails, chapters, assets);
     } catch (e: any) {
       console.error(e);
       alert("Zip bundle creation failed: " + e.message);
@@ -4729,109 +5325,279 @@ export default function App() {
     hr() {
       return <hr className="my-8 border-zinc-200 dark:border-zinc-800" />;
     },
+    p({ children }: any) {
+      const flatText = React.Children.toArray(children)
+        .map((c: any) => (typeof c === 'string' ? c : ''))
+        .join('')
+        .trim();
+      const pbMatch = flatText.match(/^\[NY SIDE #(\d+)\]$/i);
+      if (pbMatch && activeChapterId) {
+        const pbIndex = parseInt(pbMatch[1], 10);
+        const moveOrDeletePageBreak = (action: 'up' | 'down' | 'delete') => {
+          setChapters(prev => prev.map(c => {
+            if (c.id !== activeChapterId) return c;
+            const normalized = c.content
+              .replace(/\r\n/g, '\n')
+              .replace(/([^\n])\n(\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)/gi, '$1\n\n$2')
+              .replace(/(\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)\n([^\n])/gi, '$1\n\n$2');
+            const blocks = normalized.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+            const isPbBlock = (b: string) => /^(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)$/i.test(b);
+
+            let seen = 0;
+            let blockIdx = -1;
+            for (let i = 0; i < blocks.length; i++) {
+              if (isPbBlock(blocks[i])) {
+                if (seen === pbIndex) {
+                  blockIdx = i;
+                  break;
+                }
+                seen++;
+              }
+            }
+            if (blockIdx === -1) return c;
+
+            if (action === 'delete') {
+              blocks.splice(blockIdx, 1);
+            } else {
+              const targetIdx = action === 'up' ? blockIdx - 1 : blockIdx + 1;
+              if (targetIdx < 0 || targetIdx >= blocks.length) return c;
+              const tmp = blocks[blockIdx];
+              blocks[blockIdx] = blocks[targetIdx];
+              blocks[targetIdx] = tmp;
+            }
+            return { ...c, content: blocks.join('\n\n') };
+          }));
+          pushHistorySnapshot(action === 'delete' ? 'Removed page break' : `Moved page break ${action}`);
+        };
+
+        return (
+          <div className="my-6 flex items-center gap-3 select-none">
+            <div className="flex-1 border-t-2 border-dashed border-indigo-300" />
+            <div className="inline-flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-1 rounded-full text-[11px] font-bold text-indigo-800 shadow-2xs">
+              <span>📄 NY SIDE BEGYNNER HER</span>
+              <button
+                type="button"
+                onClick={() => moveOrDeletePageBreak('up')}
+                className="p-0.5 hover:bg-indigo-200/70 rounded cursor-pointer"
+                title="Flytt sideskift opp ett avsnitt"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => moveOrDeletePageBreak('down')}
+                className="p-0.5 hover:bg-indigo-200/70 rounded cursor-pointer"
+                title="Flytt sideskift ned ett avsnitt"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => moveOrDeletePageBreak('delete')}
+                className="p-0.5 text-indigo-500 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                title="Fjern sideskift"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex-1 border-t-2 border-dashed border-indigo-300" />
+          </div>
+        );
+      }
+      if (activeChapterId && flatText.length >= 4) {
+        const handleInsertPageBreakAfterParagraph = () => {
+          setChapters(prev => prev.map(c => {
+            if (c.id !== activeChapterId) return c;
+            const normalized = c.content.replace(/\r\n/g, '\n');
+            const blocks = normalized.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+            const stripMd = (s: string) => s.replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim();
+            const targetNorm = stripMd(flatText);
+            const targetPrefix = targetNorm.slice(0, 42);
+
+            let matchIdx = blocks.findIndex(b => stripMd(b) === targetNorm);
+            if (matchIdx === -1 && targetPrefix.length >= 12) {
+              matchIdx = blocks.findIndex(b => stripMd(b).includes(targetPrefix));
+            }
+            if (matchIdx === -1) return c;
+
+            // Don't double-insert if next block is already a page break
+            if (blocks[matchIdx + 1] && /^(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)$/i.test(blocks[matchIdx + 1])) {
+              return c;
+            }
+            blocks.splice(matchIdx + 1, 0, '[NY SIDE]');
+            return { ...c, content: blocks.join('\n\n') };
+          }));
+          pushHistorySnapshot('Inserted page break after paragraph');
+        };
+
+        return (
+          <div className="relative group/para">
+            <p>{children}</p>
+            <button
+              type="button"
+              onClick={handleInsertPageBreakAfterParagraph}
+              className="opacity-0 group-hover/para:opacity-100 focus:opacity-100 transition-opacity absolute -bottom-2.5 right-0 z-10 px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white border border-indigo-200 text-[10px] font-bold shadow-xs cursor-pointer select-none"
+              title="Start en ny side rett under dette avsnittet ([NY SIDE])"
+            >
+              📄 + Ny side under
+            </button>
+          </div>
+        );
+      }
+      return <p>{children}</p>;
+    },
     img: ({ node, ...props }: any) => {
       const src = props.src || '';
       const alt = props.alt || 'Visual Illustration';
-      const altId = alt || src || Math.random().toString();
+      const safeAltKey = (alt || '').trim();
 
       const isAsset = src.startsWith('asset:');
         const assetId = isAsset ? src.replace('asset:', '').trim() : '';
         const isPlaceholder = src.startsWith('placeholder:') || src === 'placeholder' || src === '';
 
         const illustration = isAsset ? chapterIllustrations.find(i => i.id === assetId) : undefined;
-        const storedImage = illustration?.imageUrl || imageBag[altId] || imageBag[src] || imageBag[alt] || (src.startsWith('data:') || src.startsWith('http') ? src : null);
+        // Strict per-asset lookup so two placeholders/scenes can NEVER collide on '' or shared placeholder URLs
+        const storedImage = isAsset
+          ? (illustration?.imageUrl || (assetId ? imageBag[assetId] : null) || null)
+          : (src.startsWith('data:') || src.startsWith('http')
+              ? src
+              : (safeAltKey && imageBag[`alt:${safeAltKey}`] ? imageBag[`alt:${safeAltKey}`] : null));
 
         const [isGenerating, setIsGenerating] = useState(false);
         const [isEditingPrompt, setIsEditingPrompt] = useState(false);
         const [refineText, setRefineText] = useState(illustration?.prompt || alt || '');
         const fileInputRef = useRef<HTMLInputElement>(null);
 
-        // Action: Generate or Re-generate with Nano Banana
+        // Action: Generate or Re-generate with OpenAI / Nano Banana
         const handleGenerateOrRegenerate = async (customPrompt?: string, forceBlueprint = false) => {
           setIsGenerating(true);
           try {
-            const promptToUse = customPrompt || refineText || alt || 'Technical Architecture Blueprint';
+            const rawPrompt = (customPrompt || refineText || alt || 'Story scene illustration')
+              .replace(/^(?:Visual|Illustration|Image|Figure)\s*:\s*/i, '')
+              .trim();
             const activeChap = chapters.find(c => c.id === activeChapterId);
             const isGuides = category === 'guides' || category === 'white_paper';
 
+            // Extract surrounding manuscript paragraph context so the generated illustration faithfully matches the exact scene
+            let sceneContextExcerpt = '';
+            if (activeChap?.content) {
+              const contentStr = activeChap.content;
+              const needle = isAsset && assetId ? `asset:${assetId}` : (alt ? alt.slice(0, 40) : src);
+              const idx = needle ? contentStr.indexOf(needle) : -1;
+              if (idx >= 0) {
+                const start = Math.max(0, idx - 350);
+                const end = Math.min(contentStr.length, idx + 650);
+                sceneContextExcerpt = contentStr
+                  .slice(start, end)
+                  .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+                  .replace(/\(asset:[^)]+\)/g, '')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+              }
+            }
+
+            const promptToUse = sceneContextExcerpt
+              ? `${rawPrompt}\n\nEXACT MANUSCRIPT SCENE CONTEXT (illustrate this exact moment faithfully): "${sceneContextExcerpt}"`
+              : rawPrompt;
+
             let b64 = '';
             if (forceBlueprint) {
-              b64 = generateProceduralSceneSvg(promptToUse, illustration?.colorMode || 'color', isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration', [], category);
+              b64 = generateProceduralSceneSvg(rawPrompt, illustration?.colorMode || 'color', isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration', [], category);
             } else {
               const timeoutPromise = new Promise<string>((_, reject) =>
-                setTimeout(() => reject(new Error('Visual generation timeout')), 20000)
+                setTimeout(() => reject(new Error('Bildegenereringen tok for lang tid (>75 sek). Prøv igjen.')), 75000)
               );
               const genPromise = generateSceneIllustrationWithNanoBanana({
                 scenePrompt: promptToUse,
                 chapterTitle: activeChap?.title || 'Chapter',
                 colorMode: illustration?.colorMode || 'color',
-                artStyle: illustration?.artStyle || (isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration'),
+                artStyle: illustration?.artStyle || (isGuides ? 'Modern Tech & SaaS Vector' : 'Storybook Watercolor & Digital Illustration'),
                 aspectRatio: (illustration?.aspectRatio as any) || (isGuides ? '16:9' : '4:3'),
+                charactersInScene: characterBible,
+                referenceImages: getActiveReferenceImages(),
                 bookCategory: category,
                 apiKey: customApiKey
               });
               try {
                 b64 = await Promise.race([genPromise, timeoutPromise]);
-              } catch (raceErr) {
-                console.warn('Fast visual fallback applied:', raceErr);
-                b64 = generateProceduralSceneSvg(promptToUse, illustration?.colorMode || 'color', isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration', [], category);
+              } catch (raceErr: any) {
+                console.error('Visual generation error:', raceErr);
+                alert(raceErr?.message || 'Kunne ikke generere illustrasjon. Sjekk OpenAI- eller Gemini-nøkkelen din i User Settings -> Personal API Keys.');
+                return;
               }
             }
 
             if (b64) {
-              // Immediately bridge image into local imageBag so UI flips to rendered view instantly
-              setImageBag(prev => ({
-                ...prev,
-                [altId]: b64,
-                [src]: b64,
-                [alt]: b64,
-                [assetId || '']: b64
-              }));
+              const cleanAltForMd = (rawPrompt || alt || 'Illustration').replace(/[\[\]\r\n()]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-              if (isAsset && illustration) {
-                // Update existing illustration in-place
-                const updated = chapterIllustrations.map(i => i.id === assetId ? { ...i, imageUrl: b64, prompt: promptToUse } : i);
+              // Check if this assetId was accidentally duplicated in the chapter; if so, fork a fresh unique ID!
+              const activeContent = activeChap?.content || '';
+              const assetOccurrences = isAsset && assetId
+                ? (activeContent.match(new RegExp(`asset:${assetId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g')) || []).length
+                : 0;
+
+              if (isAsset && illustration && assetOccurrences <= 1) {
+                setImageBag(prev => ({
+                  ...prev,
+                  [assetId]: b64
+                }));
+                const updated = chapterIllustrations.map(i => i.id === assetId ? { ...i, imageUrl: b64, prompt: rawPrompt } : i);
                 setChapterIllustrations(updated);
                 setIsEditingPrompt(false);
                 pushHistorySnapshot('Regenerated manuscript visual');
               } else {
-                // Create new illustration and replace placeholder in markdown
+                // Create a brand new unique illustration ID and replace ONLY this exact single image occurrence
                 const newId = 'illus_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
                 const newIll: ChapterIllustration = {
                   id: newId,
                   chapterId: activeChapterId || 'chapter',
-                  sceneTitle: (alt || 'Manuscript Visual').slice(0, 50),
-                  prompt: promptToUse,
+                  sceneTitle: cleanAltForMd.slice(0, 50),
+                  prompt: rawPrompt,
                   imageUrl: b64,
-                  colorMode: 'color',
-                  artStyle: isGuides ? 'Modern Tech & SaaS Vector' : 'Digital Illustration',
-                  aspectRatio: isGuides ? '16:9' : '4:3',
+                  colorMode: illustration?.colorMode || 'color',
+                  artStyle: illustration?.artStyle || (isGuides ? 'Modern Tech & SaaS Vector' : 'Storybook Watercolor & Digital Illustration'),
+                  aspectRatio: illustration?.aspectRatio || (isGuides ? '16:9' : '4:3'),
                   characterNamesUsed: [],
                   createdAt: Date.now(),
                   insertedInMarkdown: true
                 };
+                setImageBag(prev => ({
+                  ...prev,
+                  [newId]: b64,
+                  ...(safeAltKey ? { [`alt:${safeAltKey}`]: b64 } : {})
+                }));
                 setChapterIllustrations(prev => [newIll, ...prev]);
+                setIsEditingPrompt(false);
 
                 if (activeChapterId) {
                   setChapters(prev => prev.map(c => {
                     if (c.id !== activeChapterId) return c;
                     let newContent = c.content;
-                    if (src) {
-                      const escapedSrc = src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                      newContent = newContent.replace(new RegExp(`!\\[[^\\]]*\\]\\(${escapedSrc}\\)`, 'g'), `![${alt}](asset:${newId})`);
+                    const escapedSrc = src ? src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+                    const escapedAlt = alt ? alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+
+                    // 1. Replace ONLY the single occurrence matching BOTH exact alt and exact src (no 'g' flag!)
+                    if (escapedAlt && escapedSrc) {
+                      newContent = newContent.replace(new RegExp(`!\\[${escapedAlt}\\]\\(${escapedSrc}\\)`), `![${cleanAltForMd}](asset:${newId})`);
                     }
-                    if (newContent === c.content && alt) {
-                      const escapedAlt = alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                      newContent = newContent.replace(new RegExp(`!\\[${escapedAlt}\\]\\([^\\)]*\\)`, 'g'), `![${alt}](asset:${newId})`);
+                    // 2. Fallback: replace single occurrence matching exact alt
+                    if (newContent === c.content && escapedAlt) {
+                      newContent = newContent.replace(new RegExp(`!\\[${escapedAlt}\\]\\([^\\)]*\\)`), `![${cleanAltForMd}](asset:${newId})`);
                     }
-                    if (newContent === c.content && src.startsWith('placeholder:')) {
-                      const phId = src.replace('placeholder:', '');
-                      newContent = newContent.replace(new RegExp(`!\\[[^\\]]*\\]\\(placeholder:${phId}\\)`, 'g'), `![${alt}](asset:${newId})`);
+                    // 3. Fallback: replace single occurrence matching exact src
+                    if (newContent === c.content && escapedSrc) {
+                      newContent = newContent.replace(new RegExp(`!\\[[^\\]]*\\]\\(${escapedSrc}\\)`), `![${cleanAltForMd}](asset:${newId})`);
                     }
-                    if (newContent === c.content && alt) {
-                      const escapedAlt = alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                      newContent = newContent.replace(new RegExp(`\\[(?:IMAGE|ILLUSTRATION|VISUAL|FIGURE):\\s*${escapedAlt}\\]`, 'gi'), `![${alt}](asset:${newId})`);
+                    // 4. Fallback: bracketed [Illustration: ...] / [Illustrasjon: ...] / [Bilde: ...] syntax (exact or flexible prefix)
+                    if (newContent === c.content && escapedAlt) {
+                      newContent = newContent.replace(new RegExp(`\\[(?:IMAGE|ILLUSTRATION|ILLUSTRASJON|BILDE|VISUAL|FIGURE):\\s*${escapedAlt}\\s*\\]`, 'i'), `![${cleanAltForMd}](asset:${newId})`);
                     }
+                    if (newContent === c.content && alt && alt.length >= 16) {
+                      const prefixEsc = alt.slice(0, 24).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                      newContent = newContent.replace(new RegExp(`\\[(?:IMAGE|ILLUSTRATION|ILLUSTRASJON|BILDE|VISUAL|FIGURE):\\s*${prefixEsc}[^\\]]*\\]`, 'i'), `![${cleanAltForMd}](asset:${newId})`);
+                    }
+                    // 5. Clean up any stray orphaned "(asset:illus_...)" artifacts left from earlier broken replacements
+                    newContent = newContent.replace(/^\s*\(asset:illus_[a-zA-Z0-9_]+\)\s*$/gm, '');
                     return { ...c, content: newContent };
                   }));
                 }
@@ -4855,13 +5621,11 @@ export default function App() {
           const reader = new FileReader();
           reader.onload = (event) => {
             const dataUrl = event.target?.result as string;
-            setImageBag(prev => ({
-              ...prev,
-              [altId]: dataUrl,
-              [src]: dataUrl,
-              [alt]: dataUrl,
-              [assetId || '']: dataUrl
-            }));
+            if (isAsset && assetId) {
+              setImageBag(prev => ({ ...prev, [assetId]: dataUrl }));
+            } else if (safeAltKey) {
+              setImageBag(prev => ({ ...prev, [`alt:${safeAltKey}`]: dataUrl }));
+            }
             if (isAsset && illustration) {
               const updated = chapterIllustrations.map(i => i.id === assetId ? { ...i, imageUrl: dataUrl } : i);
               setChapterIllustrations(updated);
@@ -4902,6 +5666,53 @@ export default function App() {
           reader.readAsDataURL(file);
         };
 
+        // Action: Move visual block up or down by one paragraph in the manuscript
+        const handleMoveVisual = (direction: 'up' | 'down') => {
+          if (!activeChapterId) return;
+          let didMove = false;
+          setChapters(prev => prev.map(c => {
+            if (c.id !== activeChapterId) return c;
+            // Isolate any inline visual/placeholder tags onto their own paragraph blocks
+            const normalized = c.content
+              .replace(/\r\n/g, '\n')
+              .replace(/([^\n])\n(!\[[^\]]*\]\([^)]*\)|\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):[^\]]+\])/gi, '$1\n\n$2')
+              .replace(/(!\[[^\]]*\]\([^)]*\)|\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):[^\]]+\])\n([^\n])/gi, '$1\n\n$2');
+            const blocks = normalized.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+
+            let idx = -1;
+            if (src && src !== 'placeholder') {
+              idx = blocks.findIndex(b => b.includes(`(${src})`));
+            }
+            if (idx === -1 && alt) {
+              idx = blocks.findIndex(b => b.includes(`![${alt}]`));
+            }
+            if (idx === -1 && alt) {
+              const altLower = alt.trim().toLowerCase();
+              const prefix = altLower.slice(0, 28);
+              idx = blocks.findIndex(b => {
+                const low = b.toLowerCase();
+                return (low.startsWith('![') || low.startsWith('[')) && (low.includes(altLower) || (prefix.length >= 10 && low.includes(prefix)));
+              });
+            }
+
+            const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+            if (idx === -1 || targetIdx < 0 || targetIdx >= blocks.length) {
+              return c;
+            }
+
+            const swapped = [...blocks];
+            const tmp = swapped[idx];
+            swapped[idx] = swapped[targetIdx];
+            swapped[targetIdx] = tmp;
+            didMove = true;
+            return { ...c, content: swapped.join('\n\n') };
+          }));
+
+          if (didMove) {
+            pushHistorySnapshot(direction === 'up' ? 'Moved visual up in chapter' : 'Moved visual down in chapter');
+          }
+        };
+
         // Action: Delete from manuscript
         const handleDeleteFromManuscript = () => {
           if (!confirm(`Delete this visual from the manuscript?\n\n"${alt}"`)) return;
@@ -4936,8 +5747,8 @@ export default function App() {
           document.body.removeChild(a);
         };
 
-        // CASE 1: Unrendered Placeholder (Sleek, compact inline card)
-        if (!storedImage && isPlaceholder) {
+        // CASE 1: Unrendered Placeholder or Missing Asset Data (Sleek, compact inline card)
+        if (!storedImage) {
           return (
             <div className="my-5 rounded-xl border border-zinc-200/90 bg-zinc-50/80 hover:bg-zinc-50 p-3 sm:p-3.5 transition-all shadow-2xs">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -4951,6 +5762,11 @@ export default function App() {
                       <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 bg-amber-50 border border-amber-200/60 px-1.5 py-0.5 rounded">
                         Suggested Visual
                       </span>
+                      {lockedReferenceIds.length > 0 && (
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                          🔒 Karakter-ref aktiv ({lockedReferenceIds.length})
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs font-semibold text-zinc-800 truncate mt-0.5" title={alt}>
                       {alt || 'Visual Diagram / Concept'}
@@ -4959,7 +5775,26 @@ export default function App() {
                 </div>
 
                 {/* Right: Actions */}
-                <div className="flex items-center gap-2 flex-shrink-0 self-end sm:self-center">
+                <div className="flex items-center gap-1.5 flex-shrink-0 self-end sm:self-center">
+                  <div className="flex items-center bg-white border border-zinc-200 rounded-lg overflow-hidden shadow-2xs">
+                    <button
+                      type="button"
+                      onClick={() => handleMoveVisual('up')}
+                      className="p-1.5 text-zinc-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer border-r border-zinc-200"
+                      title="Flytt bildeforslaget opp ett avsnitt"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleMoveVisual('down')}
+                      className="p-1.5 text-zinc-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer"
+                      title="Flytt bildeforslaget ned ett avsnitt"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     disabled={isGenerating}
@@ -5003,8 +5838,11 @@ export default function App() {
         }
 
         // CASE 2: Rendered Visual (Asset, Base64, or Stored Image)
+        const refLockKey = assetId || (safeAltKey ? `alt:${safeAltKey}` : '');
+        const isLockedAsRef = Boolean(refLockKey && lockedReferenceIds.includes(refLockKey));
+
         return (
-          <div className="my-8 rounded-2xl border border-zinc-200/90 bg-zinc-900/5 p-2 sm:p-3 relative group transition-all hover:shadow-md">
+          <div className={`my-8 rounded-2xl border p-2 sm:p-3 relative group transition-all hover:shadow-md ${isLockedAsRef ? 'border-emerald-400 bg-emerald-50/30 ring-2 ring-emerald-200/60' : 'border-zinc-200/90 bg-zinc-900/5'}`}>
             <div className="relative rounded-xl overflow-hidden bg-zinc-950 flex items-center justify-center border border-zinc-200">
               <img
                 src={storedImage || src}
@@ -5012,8 +5850,47 @@ export default function App() {
                 className="w-full max-h-[520px] object-contain transition-transform hover:scale-[1.01]"
               />
 
+              {isLockedAsRef && (
+                <div className="absolute top-3 left-3 flex items-center gap-1.5 bg-emerald-600/95 backdrop-blur-md text-white px-2.5 py-1 rounded-lg text-[11px] font-bold shadow-md border border-emerald-400/50">
+                  <span>🔒 Karakter-ref LÅST</span>
+                </div>
+              )}
+
               {/* Floating Quick Action Overlay */}
               <div className="absolute top-3 right-3 flex items-center gap-1.5 bg-zinc-900/85 backdrop-blur-md px-2 py-1.5 rounded-xl border border-white/20 shadow-lg opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                <button
+                  type="button"
+                  onClick={() => handleMoveVisual('up')}
+                  className="p-1.5 rounded-lg text-white hover:bg-white/20 transition-colors text-xs cursor-pointer"
+                  title="Flytt bildet opp ett avsnitt"
+                >
+                  <ChevronUp className="w-3.5 h-3.5 text-sky-300" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleMoveVisual('down')}
+                  className="p-1.5 rounded-lg text-white hover:bg-white/20 transition-colors text-xs cursor-pointer"
+                  title="Flytt bildet ned ett avsnitt"
+                >
+                  <ChevronDown className="w-3.5 h-3.5 text-sky-300" />
+                </button>
+                {refLockKey && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (storedImage && !imageBag[refLockKey]) {
+                        setImageBag(prev => ({ ...prev, [refLockKey]: storedImage }));
+                      }
+                      toggleLockCharacterReference(refLockKey);
+                    }}
+                    className={`p-1.5 rounded-lg transition-colors text-xs flex items-center gap-1 cursor-pointer ${
+                      isLockedAsRef ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'text-white hover:bg-white/20'
+                    }`}
+                    title={isLockedAsRef ? 'Lås opp som karakter-referanse' : 'Lås dette bildet som karakter- og klesreferanse for alle nye scener'}
+                  >
+                    <span className="text-[11px] font-semibold">{isLockedAsRef ? '🔒 Låst ref' : '📌 Lås karakter-ref'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setIsEditingPrompt(!isEditingPrompt)}
@@ -5070,7 +5947,84 @@ export default function App() {
                   {alt}
                 </p>
               </div>
-              <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+              <div className="flex items-center gap-2 text-[11px] text-zinc-400 flex-wrap">
+                <div className="inline-flex items-center bg-white border border-zinc-200 rounded-md overflow-hidden shadow-2xs">
+                  <button
+                    type="button"
+                    onClick={() => handleMoveVisual('up')}
+                    className="px-1.5 py-0.5 text-zinc-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer border-r border-zinc-200 flex items-center gap-0.5 font-semibold"
+                    title="Flytt bildet opp ett avsnitt"
+                  >
+                    <ChevronUp className="w-3 h-3" />
+                    <span>Opp</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleMoveVisual('down')}
+                    className="px-1.5 py-0.5 text-zinc-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer flex items-center gap-0.5 font-semibold"
+                    title="Flytt bildet ned ett avsnitt"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                    <span>Ned</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!activeChapterId) return;
+                    setChapters(prev => prev.map(c => {
+                      if (c.id !== activeChapterId) return c;
+                      const normalized = c.content
+                        .replace(/\r\n/g, '\n')
+                        .replace(/([^\n])\n(!\[[^\]]*\]\([^)]*\))/gi, '$1\n\n$2')
+                        .replace(/(!\[[^\]]*\]\([^)]*\))\n([^\n])/gi, '$1\n\n$2');
+                      const blocks = normalized.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+                      let idx = -1;
+                      if (src && src !== 'placeholder') {
+                        idx = blocks.findIndex(b => b.includes(`(${src})`));
+                      }
+                      if (idx === -1 && alt) {
+                        idx = blocks.findIndex(b => b.includes(`![${alt}]`));
+                      }
+                      if (idx === -1) return c;
+                      const isPb = (b?: string) => Boolean(b && /^(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)$/i.test(b));
+                      // Insert [NY SIDE] after if not already there and not last block
+                      if (idx < blocks.length - 1 && !isPb(blocks[idx + 1])) {
+                        blocks.splice(idx + 1, 0, '[NY SIDE]');
+                      }
+                      // Insert [NY SIDE] before if not already there and not first block
+                      if (idx > 0 && !isPb(blocks[idx - 1])) {
+                        blocks.splice(idx, 0, '[NY SIDE]');
+                      }
+                      return { ...c, content: blocks.join('\n\n') };
+                    }));
+                    pushHistorySnapshot('Isolated illustration on its own full page');
+                    setHistoryNotice('📄 Bildet er nå satt på en egen helside (dekker hele siden minus en pen ramme i bokfremviseren og PDF)!');
+                    setTimeout(() => setHistoryNotice(null), 4000);
+                  }}
+                  className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-md font-bold cursor-pointer transition-colors"
+                  title="Sett dette bildet alene på en egen side ([NY SIDE] før og etter) slik at det dekker hele siden minus en pen kant"
+                >
+                  📄 Egen side
+                </button>
+                <span>•</span>
+                {refLockKey && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (storedImage && !imageBag[refLockKey]) {
+                          setImageBag(prev => ({ ...prev, [refLockKey]: storedImage }));
+                        }
+                        toggleLockCharacterReference(refLockKey);
+                      }}
+                      className={`font-semibold underline cursor-pointer ${isLockedAsRef ? 'text-emerald-700 hover:text-emerald-900' : 'text-amber-700 hover:text-amber-900'}`}
+                    >
+                      {isLockedAsRef ? '🔒 Karakter-ref LÅST' : '📌 Lås som karakter-ref'}
+                    </button>
+                    <span>•</span>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setIsEditingPrompt(!isEditingPrompt)}
@@ -5394,20 +6348,12 @@ export default function App() {
            {!sidebarCollapsed && (
              <div className="flex items-center justify-between gap-1 pt-1 border-t border-zinc-200/80 w-full text-[10px]">
                <button
-                 onClick={() => setIsSubscriptionModalOpen(true)}
+                 onClick={() => setIsUserSettingsOpen(true)}
                  className="text-blue-700 font-bold hover:underline flex items-center gap-1 cursor-pointer"
-                 title="Subscription Plans"
+                 title="Personal API Keys (BYOK)"
                >
-                 <Sparkles className="w-3 h-3 text-amber-500" />
-                 <span>PayPal SaaS</span>
-               </button>
-               <button
-                 onClick={() => setIsAdminPayPalModalOpen(true)}
-                 className="text-zinc-600 font-bold hover:text-blue-700 hover:underline flex items-center gap-1 cursor-pointer"
-                 title="PayPal Admin API Settings"
-               >
-                 <Sliders className="w-3 h-3 text-blue-600" />
-                 <span>Admin</span>
+                 <Key className="w-3 h-3 text-amber-500" />
+                 <span>API Keys (BYOK)</span>
                </button>
                <button
                  onClick={logoutUser}
@@ -5806,20 +6752,11 @@ export default function App() {
         <div className={`p-3 border-t border-zinc-200 space-y-1 ${sidebarCollapsed ? 'flex flex-col items-center p-2' : ''}`}>
           <button
             onClick={() => setIsUserSettingsOpen(true)}
-            title={sidebarCollapsed ? "User Settings" : undefined}
+            title={sidebarCollapsed ? "User Settings & API Keys" : undefined}
             className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center p-2' : 'gap-3 px-3 py-2'} rounded-lg text-sm font-medium text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer`}
           >
             <User className="w-4 h-4 shrink-0 text-blue-600" />
-            {!sidebarCollapsed && <span>User Settings</span>}
-          </button>
-
-          <button
-            onClick={() => setIsAdminPayPalModalOpen(true)}
-            title={sidebarCollapsed ? "App Owner Admin Settings" : undefined}
-            className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center p-2' : 'gap-3 px-3 py-2'} rounded-lg text-sm font-medium text-indigo-900 bg-indigo-50/60 hover:bg-indigo-100/80 border border-indigo-200/60 transition-colors cursor-pointer`}
-          >
-            <SlidersHorizontal className="w-4 h-4 shrink-0 text-indigo-600" />
-            {!sidebarCollapsed && <span className="font-extrabold text-xs">App Owner Admin</span>}
+            {!sidebarCollapsed && <span>User Settings &amp; API Keys</span>}
           </button>
         </div>
       </aside>
@@ -6059,6 +6996,7 @@ export default function App() {
                 hasIdea={Boolean(idea || bookDetails.title)}
                 hasOutline={Boolean(outline)}
                 hasChapters={chapters.length > 0}
+                hasIllustrations={chapterIllustrations.length > 0}
               />
             )}
 
@@ -6298,7 +7236,7 @@ export default function App() {
                       }}
                       disabled={isGenerating}
                     />
-                    {bookDetails.language === 'Norwegian' && (
+                    {bookDetails.language?.toLowerCase().startsWith('norwegian') && (
                       <div className="flex items-center gap-2 -mt-4 mb-6 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3.5 py-2 rounded-xl font-medium">
                         <span>🇳🇴</span>
                         <span>Språk er automatisk oppdaget og satt til <strong>Norsk</strong>. Disposisjon og kapitler genereres på norsk.</span>
@@ -6723,11 +7661,18 @@ export default function App() {
                           onChange={(e) => setBookDetails(prev => ({ ...prev, trimSize: e.target.value }))}
                           className="w-full bg-zinc-50 border border-zinc-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all font-medium appearance-none cursor-pointer"
                         >
-                          <option value="5x8">5" x 8" (Pocket Fiction)</option>
-                          <option value="6x9">6" x 9" (Standard Trade Paperbk)</option>
-                          <option value="7x10">7" x 10" (Non-Fiction/Textbook)</option>
-                          <option value="8.5x11">8.5" x 11" (Journal/Children's)</option>
-                          <option value="8x10">8" x 10" (Photo Book)</option>
+                          <optgroup label="Barnebøker & Bildebøker (Liggende / Kvadratisk)">
+                            <option value="10x8">10" × 8" — Liggende barnebok (Landscape Storybook)</option>
+                            <option value="11x8.5">11" × 8.5" — Bred liggende bildebok (Wide Landscape)</option>
+                            <option value="8.5x8.5">8.5" × 8.5" — Kvadratisk bildebok (Square Picture Book)</option>
+                            <option value="8.5x11">8.5" × 11" — Stående bildebok / Journal</option>
+                          </optgroup>
+                          <optgroup label="Standard bøker (Stående / Portrait)">
+                            <option value="6x9">6" × 9" — Standard roman / Trade Paperback</option>
+                            <option value="5x8">5" × 8" — Pocket / Fiction</option>
+                            <option value="7x10">7" × 10" — Fagbok / Non-Fiction</option>
+                            <option value="8x10">8" × 10" — Fotobok / Photo Book</option>
+                          </optgroup>
                         </select>
                       </div>
                     </div>
@@ -6744,7 +7689,9 @@ export default function App() {
                     <div className="flex items-center gap-2 mt-1.5">
                       <span className="text-xs text-zinc-400">Språk:</span>
                       <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                        {bookDetails.language === 'Norwegian' ? '🇳🇴 Norsk' : bookDetails.language || 'English'}
+                        {bookDetails.language?.toLowerCase().startsWith('norwegian')
+                          ? (bookDetails.language.includes('Nynorsk') ? '🇳🇴 Norsk (Nynorsk)' : '🇳🇴 Norsk (Bokmål)')
+                          : bookDetails.language || 'English'}
                       </span>
                     </div>
                   </div>
@@ -6885,12 +7832,26 @@ export default function App() {
                       onBatchGenerateVisuals={() => handleBatchGenerateVisuals(chapter.id)}
                       isAutoPlacingVisuals={isAutoPlacingVisuals}
                       isBatchGeneratingVisuals={isBatchGeneratingVisuals}
+                      maxVisualsPerChapter={maxVisualsPerChapter}
+                      onChangeMaxVisualsPerChapter={handleChangeMaxVisualsPerChapter}
+                      onTrimAllChaptersVisuals={handleTrimAllChaptersToMaxVisuals}
+                      onAutoLayoutChapter={() => handleAutoLayoutChapter(chapter.id)}
+                      onAutoLayoutAllChapters={handleAutoLayoutAllChapters}
+                      lockedRefCount={lockedReferenceIds.length}
                     />
                   );
                 })()}
               </div>
             )}
 
+            <Suspense
+              fallback={
+                <div className="flex flex-col items-center justify-center py-24 text-zinc-500 gap-3">
+                  <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+                  <p className="text-sm font-medium">Loading studio workspace...</p>
+                </div>
+              }
+            >
             {viewMode === 'humanizer' && (
               <HumanizerStudio
                 chapters={chapters}
@@ -7011,12 +7972,22 @@ export default function App() {
                   pushHistorySnapshot('Updated Chapter Illustrations');
                 }}
                 onInsertIllustrationIntoChapter={handleInsertIllustrationIntoChapter}
+                onReplaceChapterContent={(chId, newContent) => {
+                  setChapters(prev => prev.map(c => c.id === chId ? { ...c, content: newContent } : c));
+                  pushHistorySnapshot('Auto-generated and placed sequenced chapter illustrations');
+                }}
+                onStoreImageInBag={(assetId, dataUrl) => {
+                  setImageBag(prev => ({ ...prev, [assetId]: dataUrl }));
+                }}
+                referenceImages={getActiveReferenceImages()}
+                defaultImagesPerChapter={maxVisualsPerChapter}
                 onNavigateToChapter={(chId) => {
                   setActiveChapterId(chId);
                   setViewMode('chapter');
                 }}
               />
             )}
+            </Suspense>
 
             {viewMode === 'assets' && (
               <div className="space-y-8">
@@ -7242,8 +8213,21 @@ export default function App() {
                              <p className="text-sm font-semibold text-zinc-800">{bookDetails.pricing || '$9.99'}</p>
                            </div>
                            <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200">
-                             <label className="text-[10px] font-bold text-zinc-400 uppercase mb-1 block">Print Specs</label>
-                             <p className="text-sm font-semibold text-zinc-800">{bookDetails.trimSize || '6x9'} • NO BLEED</p>
+                             <label className="text-[10px] font-bold text-zinc-400 uppercase mb-1.5 block">Bokformat / Print Specs (PDF &amp; DOCX)</label>
+                             <select
+                               value={bookDetails.trimSize || '6x9'}
+                               onChange={(e) => setBookDetails(prev => ({ ...prev, trimSize: e.target.value }))}
+                               className="w-full bg-white border border-zinc-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-zinc-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                             >
+                               <option value="10x8">10" × 8" — Liggende barnebok (Landscape)</option>
+                               <option value="11x8.5">11" × 8.5" — Bred liggende bildebok</option>
+                               <option value="8.5x8.5">8.5" × 8.5" — Kvadratisk bildebok (Square)</option>
+                               <option value="8.5x11">8.5" × 11" — Stående bildebok</option>
+                               <option value="8x10">8" × 10" — Fotobok</option>
+                               <option value="7x10">7" × 10" — Fagbok / Non-Fiction</option>
+                               <option value="6x9">6" × 9" — Standard Trade Paperback</option>
+                               <option value="5x8">5" × 8" — Pocket Fiction</option>
+                             </select>
                            </div>
                         </div>
 
@@ -7439,6 +8423,43 @@ export default function App() {
                               <label htmlFor="pdfLinkOption" className="text-[11px] text-indigo-950 font-medium cursor-pointer select-none">
                                 Optional: Clickable Table of Contents jump links
                               </label>
+                            </div>
+                          </div>
+
+                          {/* Interactive 3D Digital Flipbook Reader App */}
+                          <div className="flex flex-col justify-between gap-3 p-4 border-2 border-amber-300 hover:border-amber-500 bg-gradient-to-br from-amber-50 via-white to-orange-50/70 rounded-2xl transition-all shadow-sm">
+                            <div className="flex items-start gap-3.5">
+                              <div className="w-11 h-11 bg-gradient-to-br from-amber-500 to-orange-500 text-white rounded-xl flex items-center justify-center flex-shrink-0 shadow-xs">
+                                <BookOpen className="w-5 h-5" />
+                              </div>
+                              <div className="text-left">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <strong className="text-sm text-amber-950 font-extrabold">Digital Bokfremviser (3D Bla-app)</strong>
+                                  <span className="bg-amber-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">NY!</span>
+                                </div>
+                                <span className="text-[11px] text-amber-900/80 leading-snug block mt-0.5">
+                                  Bla side for side som en ekte bok — tekst på venstre side og tilhørende illustrasjon på høyre!
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 pt-2 border-t border-amber-200/70">
+                              <button
+                                type="button"
+                                onClick={() => openInteractiveFlipbook(bookDetails, chapters, chapterIllustrations, imageBag, assets.coverUrl)}
+                                className="flex-1 py-2 px-3 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white text-xs font-extrabold rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Åpne &amp; Bla i boka</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => downloadInteractiveFlipbookHtml(bookDetails, chapters, chapterIllustrations, imageBag, assets.coverUrl)}
+                                className="py-2 px-3 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                                title="Last ned som frittstående offline HTML5-bokapp (.html)"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Last ned (.html)</span>
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -9995,8 +11016,14 @@ export default function App() {
         learnedRules={continuityMemory.learnedRules}
         chapterSummaries={continuityMemory.chapterSummaries}
         chapters={chapters}
+        bookTitle={bookDetails.title}
+        language={bookDetails.language}
         onUpdateLearnedRules={(rules) => setContinuityMemory(prev => ({ ...prev, learnedRules: rules }))}
         onUpdateChapterSummary={(chId, summary) => setContinuityMemory(prev => ({ ...prev, chapterSummaries: { ...prev.chapterSummaries, [chId]: summary } }))}
+        onApplyChapterFixes={(updatedContents, label) => {
+          setChapters(prev => prev.map(c => updatedContents[c.id] !== undefined ? { ...c, content: updatedContents[c.id] } : c));
+          pushHistorySnapshot(label);
+        }}
         customApiKey={customApiKey}
       />
 
@@ -10038,27 +11065,16 @@ export default function App() {
         onSuccess={() => refreshLibrary()}
       />
 
-      {/* PayPal SaaS Subscription Modal */}
-      <SubscriptionModal
-        isOpen={isSubscriptionModalOpen}
-        onClose={() => setIsSubscriptionModalOpen(false)}
-        userProfile={userProfile}
-        onPlanUpdated={(updated) => setUserProfile(updated)}
-      />
-
-      {/* User Account Settings Modal */}
+      {/* User Account & BYOK Settings Modal */}
       <UserSettingsModal
         isOpen={isUserSettingsOpen}
-        onClose={() => setIsUserSettingsOpen(false)}
+        onClose={() => {
+          setIsUserSettingsOpen(false);
+          const freshKey = localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || '';
+          setCustomApiKey(freshKey);
+        }}
         userProfile={userProfile}
         onProfileUpdated={(updated) => setUserProfile(updated)}
-        onOpenSubscriptions={() => setIsSubscriptionModalOpen(true)}
-      />
-
-      {/* App Owner SaaS Admin Settings Modal */}
-      <AdminPayPalSettingsModal
-        isOpen={isAdminPayPalModalOpen}
-        onClose={() => setIsAdminPayPalModalOpen(false)}
       />
 
       {/* AI Support Assistant Expert Modal */}

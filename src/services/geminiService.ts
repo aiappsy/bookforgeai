@@ -6,6 +6,91 @@ export interface Attachment {
   data: string;
 }
 
+const DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite";
+const FALLBACK_LITE_MODEL = "gemini-3.1-flash-lite";
+
+export function getPrimaryTextModel(): string {
+  if (typeof window !== 'undefined') {
+    const saved = localStorage.getItem('user_preferred_gemini_model');
+    if (saved && saved.trim()) return saved.trim();
+  }
+  return DEFAULT_TEXT_MODEL;
+}
+
+export function getFallbackTextModel(): string {
+  const primary = getPrimaryTextModel();
+  if (primary === "gemini-3.5-flash-lite") return "gemini-3-flash-preview";
+  return "gemini-3.5-flash-lite";
+}
+
+export function getTextModelFailoverList(): string[] {
+  return Array.from(new Set([
+    getPrimaryTextModel(),
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite"
+  ]));
+}
+
+export async function generateTextWithOpenAIFallback(
+  prompt: string,
+  systemInstruction?: string
+): Promise<string | null> {
+  const oaKey = getStoredOpenAIApiKey();
+  if (!oaKey) return null;
+
+  const messages: Array<{ role: string; content: string }> = [];
+  if (systemInstruction) {
+    messages.push({ role: 'system', content: systemInstruction });
+  }
+  messages.push({ role: 'user', content: prompt });
+
+  for (const model of ['gpt-4o', 'gpt-4o-mini']) {
+    try {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${oaKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: 0.75
+        })
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (text) {
+        console.info(`OpenAI (${model}) seamlessly handled failover during Gemini high demand!`);
+        return text;
+      }
+    } catch (err) {
+      console.warn(`OpenAI text failover (${model}) error:`, err);
+    }
+  }
+  return null;
+}
+
+export function isNorwegianLanguage(language?: string): boolean {
+  if (!language) return false;
+  const lower = language.toLowerCase();
+  return lower.includes('norwegian') || lower.includes('norsk') || lower.includes('bokmål') || lower.includes('bokmal') || lower.includes('nynorsk') || lower === 'nb' || lower === 'nn' || lower === 'no';
+}
+
+export function getNorwegianStyleDirective(language?: string): string {
+  if (!isNorwegianLanguage(language)) return '';
+  const isNynorsk = (language || '').toLowerCase().includes('nynorsk') || (language || '').toLowerCase() === 'nn';
+  const variant = isNynorsk ? 'Norsk (Nynorsk)' : 'Norsk (Bokmål)';
+  return `
+NORWEGIAN LITERARY & TYPOGRAPHIC DIRECTIVE (${variant}):
+- LANGUAGE PURITY: Write strictly and exclusively in natural, idiomatic ${variant}. Never mix Bokmål and Nynorsk, and never slip into Danish, Swedish, or translated-English syntax (anglicisms).
+- TYPOGRAPHY: Use standard Norwegian quotation marks («…») for dialogue and quotes. Use proper Norwegian comma rules and compound words (særskriving er forbudt — skriv sammensatte ord i ett ord).
+- ZERO NORWEGIAN AI CLICHÉS: Strictly avoid mechanical AI-Norwegian phrases such as «dykke ned i», «et rikt teppe av», «i dagens stadig skiftende landskap», «spiller en avgjørende rolle», «et vitnesbyrd om», «sømløst», «det er viktig å merke seg at», «avslutningsvis», «i en verden preget av», and excessive em-dashes.
+- NATURAL CADENCE: Write with crisp, literary Norwegian rhythm and authentic voice suitable for Norwegian publishers (Gyldendal / Cappelen Damm / Aschehoug quality).`;
+}
+
 function getGeminiBaseUrl() {
   if (typeof window !== 'undefined' && window.location) {
     // On Firebase Hosting or static domains, call Generative Language API directly
@@ -21,16 +106,18 @@ function getGeminiBaseUrl() {
 }
 
 function getAI(customApiKey?: string) {
-  let key = customApiKey;
+  // Always prefer the freshest key saved in localStorage so stale React/Firestore state never overrides a newly saved BYOK key
+  let key: string | undefined = undefined;
 
-  if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
-    if (typeof window !== 'undefined') {
-      key = localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || undefined;
+  if (typeof window !== 'undefined') {
+    const lsKey = localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || undefined;
+    if (lsKey && lsKey.trim() !== '' && lsKey !== 'undefined' && lsKey !== 'null') {
+      key = lsKey;
     }
   }
 
   if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
-    key = process.env.GEMINI_API_KEY;
+    key = customApiKey;
   }
 
   if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
@@ -44,35 +131,94 @@ function getAI(customApiKey?: string) {
   });
 }
 
-export async function testGeminiApiKey(apiKey: string): Promise<{ success: boolean; message: string }> {
-  try {
-    const ai = new GoogleGenAI({
-      apiKey: apiKey.trim(),
-      httpOptions: { baseUrl: getGeminiBaseUrl() }
-    });
+export async function chatWithSupportAssistant(
+  messages: Array<{ role: string; text: string }>,
+  userContext?: { email?: string; plan?: string; bookCount?: number },
+  apiKey?: string
+): Promise<string> {
+  const ai = getAI(apiKey);
+  const systemInstruction = `You are the Expert AI Assistant for 'manus' (byaiappsy), a premier AI publishing and manuscript studio running in BYOK (Bring Your Own Key) mode.
+Your job is to provide friendly, clear, expert help to authors and publishers using this application.
+
+KEY APP FEATURES YOU ARE AN EXPERT IN:
+1. Manuscript Generator & Outline Studio: Outlines books by chapter with custom word counts, audience, tone, language, and continuity memory.
+2. 300 DPI KDP Print Cover & Spine Studio: Generates high-resolution front/back covers and calculated print spine widths for Amazon KDP.
+3. Audiobook Synthesis Studio: Converts manuscripts into spoken audiobooks using Gemini TTS voices or ElevenLabs integration (BYOK).
+4. Anti-AI Humanizer Studio: Analyzes AI detection scores and rewrites text with natural human cadence.
+5. Amazon KDP Niche & Keyword Research: Analyzes market angles, keywords, and royalty estimates.
+6. BYOK Personal API Keys: Users enter their own Google Gemini (and optional ElevenLabs) API key under User Settings -> Personal API Keys. Keys are stored locally in the browser.
+7. Cloud Storage: Powered by Google Firebase Auth and Cloud Firestore so each author's books stay private and synced across devices.
+
+Maintain a polite, encouraging, professional, and helpful tone. Format answers with clear Markdown.
+Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, Books Count: ${userContext?.bookCount || 0}.`;
+
+  const formattedContents = (messages || []).map((m) => ({
+    role: m.role === 'user' ? 'user' : 'model',
+    parts: [{ text: m.text }]
+  }));
+
+  if (formattedContents.length === 0) {
+    formattedContents.push({ role: 'user', parts: [{ text: 'Hello, how can you help me with manus?' }] });
+  }
+
+  const runWithModel = async (model: string) => {
     const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: [{ role: "user", parts: [{ text: "Hello! Confirm status in 5 words." }] }]
+      model,
+      contents: formattedContents,
+      config: {
+        systemInstruction,
+        temperature: 0.7
+      }
     });
-    if (response.text) {
-      return { success: true, message: "Gemini API Key successfully verified and working!" };
-    } else {
-      return { success: false, message: "Received empty response from Gemini API." };
-    }
-  } catch (err: any) {
-    let raw = err?.message || "Failed to validate Gemini API key.";
-    if (typeof raw === 'string' && raw.trim().startsWith('{')) {
-      try {
-        const parsed = JSON.parse(raw.trim());
-        if (parsed?.error?.message) {
-          raw = parsed.error.message;
+    return response.text || "I'm here to help you publish your book with manus! What would you like assistance with?";
+  };
+
+  try {
+    return await withRetry(() => runWithModel(getPrimaryTextModel()), true);
+  } catch (e) {
+    console.warn(`Support chat primary model (${getPrimaryTextModel()}) failed, falling back to ${getFallbackTextModel()}:`, e);
+    return await withRetry(() => runWithModel(getFallbackTextModel()), true);
+  }
+}
+
+export async function testGeminiApiKey(apiKey: string): Promise<{ success: boolean; message: string }> {
+  const ai = new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: { baseUrl: getGeminiBaseUrl() }
+  });
+
+  const candidates = Array.from(new Set([getPrimaryTextModel(), "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]));
+  let lastError = "Failed to validate Gemini API key.";
+
+  for (const model of candidates) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [{ role: "user", parts: [{ text: "Hello! Confirm status in 5 words." }] }]
+      });
+      if (response.text) {
+        if (typeof window !== 'undefined') {
+          localStorage.setItem('user_preferred_gemini_model', model);
         }
-      } catch {
-        // keep raw
+        return { success: true, message: `Gemini API Key verified & active (using ${model})!` };
+      }
+    } catch (err: any) {
+      let raw = err?.message || "Failed to validate Gemini API key.";
+      if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw.trim());
+          if (parsed?.error?.message) raw = parsed.error.message;
+        } catch {}
+      }
+      lastError = raw;
+      // Only continue to next model on quota (429) or transient (503/404)
+      if (!raw.includes('429') && !raw.includes('503') && !raw.includes('404') && !raw.toLowerCase().includes('quota')) {
+        break;
       }
     }
-    return { success: false, message: raw };
   }
+
+  return { success: false, message: lastError };
 }
 
 async function withRetry<T>(fn: () => Promise<T>, hasCustomKey: boolean, maxRetries = 3, initialDelay = 2000): Promise<T> {
@@ -180,7 +326,7 @@ export async function generateBackCover(bookDetails: any, chaptersTitleList: str
   }
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -234,7 +380,7 @@ export interface AmazonNicheOpportunityResult {
 export async function researchNiche(idea: string, apiKey?: string) {
   const ai = getAI(apiKey);
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: `Analyze Amazon KDP for niche: '${idea}'. Return a JSON object with: demand_score (0-100), top_keywords (array of strings), recommended_categories (array of strings).`,
     config: {
       responseMimeType: "application/json",
@@ -307,7 +453,7 @@ Return a JSON object conforming strictly to this schema:
 - actionable_verdict: string (3-4 sentence strategic summary on how to win this niche on Amazon KDP)`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -551,34 +697,47 @@ export async function generateOutline(
       - NEVER use generic AI overused default names (e.g. "Alex", "Sarah", "Elena", "Marcus Vance", "Dr. Jenkins", "David", "Maya", "Ethan", "Chloe", "Carter"). Generate fresh, distinctive, authentic names tailored to this project's setting.`;
     }
 
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: `You are an elite Literary Architect, Bestselling Ghostwriter, and Publishing Director.
+    const outlinePrompt = `You are an elite Literary Architect, Bestselling Ghostwriter, and Publishing Director.
       Create a masterclass, publication-grade outline for a project about: '${idea}'.
       Category / Format: ${category ? category.replace('_', ' ').toUpperCase() : 'MANUSCRIPT'}${subCategory ? ` (Subcategory: ${subCategory.replace('_', ' ')})` : ''}.
       Keywords & Core Themes: ${keywords.join(", ")}.
 
-      ${architectureInstructions}`,
+      ${architectureInstructions}`;
+
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: outlinePrompt,
       config: {
-        thinkingConfig: { thinkingBudget: 2048 },
         systemInstruction: systemPrompt || systemRole
       }
     });
     return response.text || "";
   };
 
-  try {
-    return await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
-  } catch (e: any) {
-    console.warn("Outline generation retry on gemini-3.7-flash...", e);
-    return await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
+  let lastErr: any = null;
+  for (const model of getTextModelFailoverList()) {
+    try {
+      return await withRetry(() => generate(model), !!apiKey, 2, 1200);
+    } catch (e: any) {
+      lastErr = e;
+      console.warn(`Outline generation model (${model}) failed, trying next model...`, e?.message || e);
+    }
   }
+
+  // Final safety net: OpenAI failover if all Gemini models are experiencing 503 High Demand
+  const oaOutline = await generateTextWithOpenAIFallback(
+    `Create a masterclass, publication-grade book outline for: '${idea}'. Category: ${category || 'MANUSCRIPT'}. Keywords: ${keywords.join(', ')}. Match the language of the idea.`,
+    systemPrompt || "You are an elite Literary Architect and Bestselling Ghostwriter."
+  );
+  if (oaOutline) return oaOutline;
+
+  throw lastErr || new Error("Outline generation failed across all available models.");
 }
 
 export async function extractChapters(outline: string, apiKey?: string, language: string = 'English') {
   const ai = getAI(apiKey);
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: `Extract a list of chapter titles exactly as they appear in this outline. Return a JSON array of strings. Keep them in ${language}. Outline: ${outline}`,
     config: { 
       responseMimeType: "application/json",
@@ -657,7 +816,7 @@ OUTLINE TO TRANSLATE:
 ${outline}`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: prompt,
   }), !!apiKey);
 
@@ -719,7 +878,7 @@ export async function summarizeChapterForContinuity(
   const ai = getAI(apiKey);
   try {
     const res = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: `Provide a concise 2 to 3 sentence narrative and factual summary of what occurs and is established in Chapter titled "${chapterTitle}". Focus on plot progression, key character developments, core arguments, and current narrative state. Do NOT include introductory filler.
 
 CHAPTER CONTENT:
@@ -760,7 +919,7 @@ Return JSON matching this exact schema:
 If the user feedback is purely a typo fix or non-repeatable change, return an empty array {"rules": []}.`;
 
     const res = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -958,9 +1117,11 @@ export async function generateChapter(
          * ${isTechnicalDoc
              ? 'PRACTICAL CLARITY & FACTUAL PRECISION: Write with direct authority, clear actionable terminology, concrete examples/checklists, and zero fictional melodrama.'
              : 'RICH SENSORY DETAIL & ACTIVE VERBS: Write with visceral clarity, emotional resonance, grounded metaphors, and natural authority.'}
+      ${getNorwegianStyleDirective(systemPrompt?.includes('Nynorsk') ? 'Norwegian (Nynorsk)' : (isNorwegianLanguage(systemPrompt) || detectLanguageFromText(`${topic} ${chapterTitle} ${outline.slice(0, 400)}`) === 'Norwegian' ? 'Norwegian (Bokmål)' : ''))}
       - STRATEGIC INLINE VISUAL PLACEHOLDERS:
-         At 1 to 2 pivotal conceptual moments (e.g. system architecture diagrams, procedural flowcharts, terminal workflows, or key narrative scenes), insert a clean visual placeholder on its own line between paragraphs:
-         ![Visual: Specific detailed description of the diagram, workflow, or scene](placeholder:visual_${Date.now()}_1)
+         At 1 to 2 pivotal conceptual moments (e.g. system architecture diagrams, procedural flowcharts, terminal workflows, or key narrative scenes), insert a clean visual placeholder on its own line between paragraphs using a UNIQUE sequential ID for each image (_1, _2, etc.) and NO brackets or parentheses inside the description:
+         ![Visual: Specific detailed description matching the exact scene right beside this paragraph](placeholder:visual_${Date.now()}_1)
+         (If you insert a second visual in the same chapter, MUST use a different ID such as placeholder:visual_${Date.now()}_2.)
          Do NOT paste base64 or external links. Use this clean placeholder syntax so the visual engine can autoplace the image later.`,
       config: {
         systemInstruction: (systemPrompt ? `${systemPrompt}\n\n` : '') + defaultSystemPersona
@@ -989,15 +1150,27 @@ export async function generateChapter(
     }
   };
 
-  try {
-    return await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
-  } catch (e: any) {
-    if (e.message?.includes('cancelled') || signal?.aborted) {
-      throw e;
+  let lastChapErr: any = null;
+  for (const model of getTextModelFailoverList()) {
+    try {
+      return await withRetry(() => generate(model), !!apiKey, 2, 1200);
+    } catch (e: any) {
+      if (e.message?.includes('cancelled') || signal?.aborted) {
+        throw e;
+      }
+      lastChapErr = e;
+      console.warn(`Chapter generation model (${model}) failed, trying next model...`, e?.message || e);
     }
-    console.warn("Flash model 3.7 failed for chapter generation. Retrying with high-velocity gemini-2.5-flash...", e);
-    return await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
   }
+
+  // Final safety net: OpenAI failover during Gemini 503 High Demand
+  const oaChap = await generateTextWithOpenAIFallback(
+    `Write the complete, richly detailed chapter titled "${chapterTitle}" for the book about "${topic}". Follow this outline:\n${outline}\n\n${categorySpecificRequirements}`,
+    (systemPrompt ? `${systemPrompt}\n\n` : '') + defaultSystemPersona
+  );
+  if (oaChap) return sanitizeAiBuzzwords(oaChap);
+
+  throw lastChapErr || new Error("Chapter generation failed across all models.");
 }
 
 export interface ChapterContext {
@@ -1231,10 +1404,10 @@ ALWAYS USE THIS EXACT MARKDOWN FORMAT: ![Detailed prompt describing the visual](
 
   let response: any;
   try {
-    response = await withRetry(() => callModel("gemini-3.5-flash"), !!apiKey);
+    response = await withRetry(() => callModel(getPrimaryTextModel()), !!apiKey);
   } catch (e: any) {
-    console.warn("Primary chat call failed on gemini-3.7-flash, retrying...", e);
-    response = await withRetry(() => callModel("gemini-3.5-flash"), !!apiKey);
+    console.warn(`Primary chat call failed on ${getPrimaryTextModel()}, falling back to ${getFallbackTextModel()}...`, e);
+    response = await withRetry(() => callModel(getFallbackTextModel()), !!apiKey);
   }
 
   let replyText = response.text || "";
@@ -1380,7 +1553,7 @@ CRITICAL: DO NOT copy or clone any specific existing book cover, copyrighted lay
   }
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: 'user', parts: userParts.map(p => typeof p === 'string' ? { text: p } : p) }],
     config: {
       systemInstruction: directive
@@ -1390,6 +1563,148 @@ CRITICAL: DO NOT copy or clone any specific existing book cover, copyrighted lay
   return response.text?.trim() || baseRequest;
 }
 
+export function getStoredOpenAIApiKey(): string | undefined {
+  if (typeof window !== 'undefined') {
+    const k = localStorage.getItem('user_custom_openai_key') || localStorage.getItem('openai_api_key');
+    if (k && k.trim() && k !== 'undefined' && k !== 'null') return k.trim();
+  }
+  return undefined;
+}
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) return null;
+    const mime = match[1];
+    const b64 = match[2];
+    const binStr = atob(b64);
+    const len = binStr.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch (e) {
+    console.warn("Could not convert reference image dataUrl to Blob:", e);
+    return null;
+  }
+}
+
+export async function generateImageWithOpenAI(
+  prompt: string,
+  aspectRatio: '1:1' | '16:9' | '4:3' | '3:4' | '2:3' = '4:3',
+  explicitOpenAiKey?: string,
+  referenceImages?: string[]
+): Promise<string | null> {
+  const key = explicitOpenAiKey || getStoredOpenAIApiKey();
+  if (!key) return null;
+
+  const size =
+    aspectRatio === '3:4' || aspectRatio === '2:3'
+      ? '1024x1536'
+      : aspectRatio === '1:1'
+        ? '1024x1024'
+        : '1536x1024';
+
+  const validRefs = (referenceImages || [])
+    .filter(r => typeof r === 'string' && r.startsWith('data:image/') && !r.startsWith('data:image/svg'))
+    .slice(0, 3);
+
+  const models = ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1-mini'];
+
+  // 1. If user locked 1-3 Character Reference images, use OpenAI /v1/images/edits for true visual character/outfit/shoe consistency!
+  if (validRefs.length > 0) {
+    const refBlobs = validRefs.map(dataUrlToBlob).filter((b): b is Blob => b !== null);
+    if (refBlobs.length > 0) {
+      const continuityPrompt = `STRICT VISUAL CHARACTER & STYLE CONTINUITY MANDATE:
+The attached reference image(s) define the EXACT canonical appearance of the book's characters and illustration style.
+You MUST keep the EXACT same faces, hair, ages, proportions, clothing, sweaters, trousers/dresses, colors, shoes/sneakers, and warm storybook illustration style from the reference image(s) — while illustrating the BRAND NEW scene, poses, expressions, and environment described below. Do NOT copy the old pose or old background; draw the NEW scene with the SAME characters!
+
+NEW SCENE TO ILLUSTRATE:
+${prompt}`.slice(0, 3800);
+
+      for (const model of models) {
+        try {
+          const form = new FormData();
+          form.append('model', model);
+          form.append('prompt', continuityPrompt);
+          form.append('n', '1');
+          form.append('size', size);
+          form.append('quality', 'medium');
+          form.append('output_format', 'jpeg');
+          form.append('output_compression', '85');
+          refBlobs.forEach((blob, idx) => {
+            const ext = blob.type.includes('png') ? 'png' : 'jpg';
+            form.append(refBlobs.length > 1 ? 'image[]' : 'image', blob, `character_ref_${idx}.${ext}`);
+          });
+
+          const res = await fetch('https://api.openai.com/v1/images/edits', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${key}`
+            },
+            body: form
+          });
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            console.warn(`OpenAI reference-locked edit (${model}) returned HTTP ${res.status}:`, errText.slice(0, 220));
+            continue;
+          }
+          const data = await res.json();
+          const b64 = data?.data?.[0]?.b64_json;
+          if (b64) {
+            console.info(`OpenAI (${model}) generated character-consistent illustration using ${refBlobs.length} locked reference image(s)!`);
+            return `data:image/jpeg;base64,${b64}`;
+          }
+          const imgUrl = data?.data?.[0]?.url;
+          if (imgUrl) return imgUrl;
+        } catch (err) {
+          console.warn(`OpenAI reference edit error (${model}):`, err);
+        }
+      }
+    }
+  }
+
+  // 2. Standard text-to-image generation when no reference image is locked (or edit endpoint unavailable)
+  for (const model of models) {
+    try {
+      const res = await fetch('https://api.openai.com/v1/images/generations', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${key}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          prompt: prompt.slice(0, 3800),
+          n: 1,
+          size,
+          quality: 'medium',
+          output_format: 'jpeg',
+          output_compression: 85
+        })
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn(`OpenAI image model ${model} returned HTTP ${res.status}:`, errText.slice(0, 200));
+        continue;
+      }
+      const data = await res.json();
+      const b64 = data?.data?.[0]?.b64_json;
+      if (b64) {
+        console.info(`OpenAI (${model}) generated real book illustration!`);
+        return `data:image/jpeg;base64,${b64}`;
+      }
+      const imgUrl = data?.data?.[0]?.url;
+      if (imgUrl) return imgUrl;
+    } catch (err) {
+      console.warn(`OpenAI image generation error (${model}):`, err);
+    }
+  }
+  return null;
+}
+
 export async function generateInlineImage(prompt: string, apiKey?: string) {
   const ai = getAI(apiKey);
   
@@ -1397,13 +1712,19 @@ export async function generateInlineImage(prompt: string, apiKey?: string) {
   const expertPrompt = await artDirectorAgent(prompt, 'inline', apiKey);
   console.log("Art Director engineered inline prompt:", expertPrompt);
 
-  const imageModels = ["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "imagen-3.0-generate-002"];
+  // 1. If OpenAI key is configured, use OpenAI gpt-image for fast, reliable raster book illustrations
+  const openAiImg = await generateImageWithOpenAI(expertPrompt, '16:9');
+  if (openAiImg) return openAiImg;
+
+  // 2. Try Gemini / Nano Banana native image models
+  const imageModels = ["gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-3-pro-image", "gemini-3.1-flash-lite-image"];
   for (const model of imageModels) {
     try {
       const response = await withRetry(() => ai.models.generateContent({
         model,
         contents: expertPrompt,
         config: {
+          responseModalities: [Modality.IMAGE],
           imageConfig: {
             aspectRatio: "16:9",
             imageSize: "1K"
@@ -1413,7 +1734,7 @@ export async function generateInlineImage(prompt: string, apiKey?: string) {
       
       for (const part of response.candidates?.[0]?.content?.parts || []) {
         if (part.inlineData) {
-          return `data:image/jpeg;base64,${part.inlineData.data}`;
+          return `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
         }
       }
     } catch (err: any) {
@@ -1599,7 +1920,14 @@ export async function createCover(
   const genre = bookDetails?.genre || '';
   const description = bookDetails?.description || '';
 
-  console.info("Generating bespoke AI SVG book cover for:", title);
+  console.info("Generating bespoke book cover for:", title);
+
+  // 1. If OpenAI key is configured, generate a real publication-grade raster book cover
+  if (getStoredOpenAIApiKey()) {
+    const coverPrompt = `Professional bestselling physical book cover illustration for "${title}"${subtitle ? `: ${subtitle}` : ''}${authorName ? ` by ${authorName}` : ''}. Genre: ${genre || 'Storybook'}. ${description ? `Theme: ${description.slice(0, 350)}.` : ''} ${prompt}. Stunning editorial composition, rich lighting, clean typography space, publication quality, no watermarks.`;
+    const oaCover = await generateImageWithOpenAI(coverPrompt, '3:4');
+    if (oaCover) return oaCover;
+  }
 
   // Ask Gemini AI to generate a custom XML SVG cover specifically crafted for this book's title, genre, and details
   const svgSystemPrompt = `You are an elite Book Cover Art Director. Generate a complete, standalone, valid XML SVG image (viewBox="0 0 1200 1600", width="1200", height="1600") for a high-end physical book cover.
@@ -1618,7 +1946,7 @@ COVER DESIGN REQUIREMENTS:
 4. Return ONLY valid XML SVG starting with <svg> and ending with </svg>. No markdown block quotes, no markdown explanation before or after.`;
 
   try {
-    const modelsToTry = ["gemini-3.5-flash", "gemini-3.1-flash-lite"];
+    const modelsToTry = [getPrimaryTextModel(), "gemini-3.1-flash-lite"];
     for (const model of modelsToTry) {
       try {
         const response = await withRetry(() => ai.models.generateContent({
@@ -1648,26 +1976,30 @@ COVER DESIGN REQUIREMENTS:
 export async function synthesizeAudiobook(manuscript: string, apiKey?: string) {
   const ai = getAI(apiKey);
   const sampleText = manuscript.substring(0, 1000);
-  try {
-    const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.1-flash-tts-preview",
-      contents: [{ parts: [{ text: sampleText }] }],
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Kore' },
+  const ttsModels = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
+
+  for (const ttsModel of ttsModels) {
+    try {
+      const response = await withRetry(() => ai.models.generateContent({
+        model: ttsModel,
+        contents: [{ parts: [{ text: sampleText }] }],
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            },
           },
         },
-      },
-    }), !!apiKey);
-    
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (base64Audio) {
-      return `data:audio/mp3;base64,${base64Audio}`;
+      }), !!apiKey);
+
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (base64Audio) {
+        return `data:audio/mp3;base64,${base64Audio}`;
+      }
+    } catch (err) {
+      console.warn(`Audiobook TTS model ${ttsModel} failed, trying fallback:`, err);
     }
-  } catch (err) {
-    console.warn("Audiobook synthesis unavailable:", err);
   }
   return null;
 }
@@ -1750,7 +2082,7 @@ ${context}
 Return a JSON object with a single property "keywords": array of exactly 7 strings.`;
 
     const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: [{ role: "user", parts: [{ text: prompt }] }],
       config: {
         responseMimeType: "application/json",
@@ -1781,7 +2113,7 @@ Return a JSON object with a single property "keywords": array of exactly 7 strin
 export async function optimizeMetadata(idea: string, apiKey?: string, language: string = 'English') {
   const ai = getAI(apiKey);
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: `You are an expert Amazon KDP publishing specialist and SEO strategist.
 Analyze the following book details, title, and manuscript context, and generate deeply relevant KDP metadata, keywords, and BISAC categories specifically tailored to THIS EXACT BOOK.
 
@@ -1918,7 +2250,7 @@ Include clear guidelines on:
 Format as a clear, directive prompt starting with: "MATCH THIS COPYWRITING STYLE:" followed by bullet points.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -1952,7 +2284,7 @@ Return a JSON object with:
 - chapters: array of objects with { title: string, content: string }`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -2071,7 +2403,7 @@ Structure the Press Release strictly with:
 Write in clean, polished Markdown. CRITICAL: Match the requested language (${bookDetails.language || 'English'}).`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2101,7 +2433,7 @@ Include emojis, line breaks for readability, clear Calls to Action (CTAs), and 5
 Format nicely with Markdown headings for each post.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2130,7 +2462,7 @@ Generate 4 emails with Subject Line, Preview Text, Email Body, and Call To Actio
 Format clearly in Markdown.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2162,7 +2494,7 @@ Provide:
 Output in clean Markdown format.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2197,7 +2529,7 @@ Return a JSON object matching this structure:
 }`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       responseMimeType: "application/json",
@@ -2263,7 +2595,7 @@ Provide a structured Markdown guide containing:
 6. **Grassroots Guerrilla Marketing Tactics (Zero Budget)**`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2300,7 +2632,7 @@ export async function generateBetaReaderCritique(
   6. "executiveSummary": A 2-paragraph overall report summarizing strengths and critical fixes before publishing.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       responseMimeType: "application/json",
@@ -2378,7 +2710,7 @@ INSTRUCTIONS:
 5. Do NOT include meta-conversational text, preface, or commentary before/after the chapter content.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2474,7 +2806,7 @@ Output a clean, valid JSON object with:
 - "summary_of_changes": string[] (list of 3 to 5 key audio optimizations made, e.g. "Removed 12 redundant dialogue tags", "Converted numerical values to phonetic spoken words", "Restructured 8 complex sentences for oral breathing cadence")`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       thinkingConfig: { thinkingBudget: 1024 },
@@ -2531,7 +2863,7 @@ PERFORM THE FOLLOWING COMPREHENSIVE DIRECTORIAL TASKS:
 8. Output entire result as a clean, valid JSON object matching the requested schema.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       thinkingConfig: { thinkingBudget: 2048 },
@@ -2659,7 +2991,7 @@ export async function generateAudiobookScript(
   6. **Closing Audio Cue & Chapter Outro**`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   }), !!apiKey);
 
@@ -2834,6 +3166,17 @@ export function sanitizeAiBuzzwords(text: string): string {
     [/\bpivotal role\b/gi, "central role"],
     [/\bpivotal moment\b/gi, "key turning point"],
     [/\bpivotal\b/gi, "crucial"],
+    // Norwegian AI cliché & anglicism cleanup
+    [/\bdykke dypt ned i\b/gi, "utforske"],
+    [/\bdykke ned i\b/gi, "gå inn i"],
+    [/\bdykker ned i\b/gi, "går inn i"],
+    [/\bet rikt teppe av\b/gi, "en blanding av"],
+    [/\bi dagens stadig skiftende landskap\b/gi, "i dag"],
+    [/\bi dagens raskt skiftende verden\b/gi, "i vår tid"],
+    [/\bet vitnesbyrd om\b/gi, "et tydelig tegn på"],
+    [/\bspiller en avgjørende rolle\b/gi, "er helt sentralt"],
+    [/\bsømløst\b/gi, "knirkefritt"],
+    [/\bdet er viktig å merke seg at\b/gi, "merk at"],
     [/\bintricate web\b/gi, "complex network"],
     [/\bintricate\b/gi, "detailed"],
     [/\brich tapestry\b/gi, "vibrant mix"],
@@ -2978,6 +3321,7 @@ CRITICAL LAWS:
 4. ${intensityGuideline}
 5. ${strategyInstructions}
 6. FORMATTING: Output ONLY the complete revised Markdown manuscript text. Language: ${language}.
+${getNorwegianStyleDirective(language)}
 
 MANUSCRIPT TEXT TO TRANSFORM:
 """
@@ -2998,11 +3342,11 @@ ${content}
   };
 
   try {
-    const result = await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
+    const result = await withRetry(() => generate(getPrimaryTextModel()), !!apiKey);
     return sanitizeAiBuzzwords(result);
   } catch (e: any) {
-    console.warn("Humanize error on gemini-3.7-flash, retrying...", e);
-    const result = await withRetry(() => generate("gemini-3.5-flash"), !!apiKey);
+    console.warn(`Humanize error on ${getPrimaryTextModel()}, falling back to ${getFallbackTextModel()}...`, e);
+    const result = await withRetry(() => generate(getFallbackTextModel()), !!apiKey);
     return sanitizeAiBuzzwords(result);
   }
 }
@@ -3025,7 +3369,7 @@ PROVIDE A COMPREHENSIVE, HIGHLY DETAILED RESPONSE COVERING:
 4. Actionable Next Steps formatted in clean Markdown.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.5-flash",
+    model: getPrimaryTextModel(),
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       thinkingConfig: { thinkingBudget: 2048 },
@@ -3107,7 +3451,7 @@ Return a JSON array of character profiles.`;
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -3210,7 +3554,7 @@ Return a JSON array matching the schema.`;
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -3265,6 +3609,7 @@ export async function generateSceneIllustrationWithNanoBanana(params: {
   artStyle: string;
   aspectRatio?: '1:1' | '16:9' | '4:3' | '3:4';
   charactersInScene?: CharacterProfile[];
+  referenceImages?: string[];
   bookCategory?: string;
   apiKey?: string;
 }): Promise<string> {
@@ -3275,6 +3620,7 @@ export async function generateSceneIllustrationWithNanoBanana(params: {
     artStyle,
     aspectRatio = '4:3',
     charactersInScene = [],
+    referenceImages = [],
     bookCategory = 'guides',
     apiKey
   } = params;
@@ -3345,78 +3691,76 @@ Composition: Masterful visual storytelling, balanced focal point, rich environme
 Output ONLY the final detailed AI generation prompt string. No code fences, no conversational text.`;
   }
 
-  const engineeredPrompt = `${scenePrompt}. ${colorModeDirective} Art Style: ${artStyle}. ${characterConsistencyInstruction}`.trim();
+  const engineeredPrompt = `${scenePrompt}. ${colorModeDirective} Art Style: ${artStyle}. ${characterConsistencyInstruction} No text, no captions, no borders, no UI frames — pure full-bleed book illustration.`.trim();
 
-  console.info("Nano Banana scene generation request:", engineeredPrompt);
+  console.info("Book scene illustration request:", engineeredPrompt);
 
-  // 1. Race Imagen 3 with a 14-second window (if supported/enabled on user's key)
-  try {
-    if ((ai.models as any).generateImages) {
-      const imagenPromise = (ai.models as any).generateImages({
-        model: 'imagen-3.0-generate-002',
-        prompt: engineeredPrompt,
+  // 1. If OpenAI key is configured, generate a real high-res storybook/editorial illustration via OpenAI gpt-image (with visual character reference lock if provided!)
+  if (getStoredOpenAIApiKey()) {
+    const oaImg = await generateImageWithOpenAI(engineeredPrompt, aspectRatio, undefined, referenceImages);
+    if (oaImg) {
+      return oaImg;
+    }
+  }
+
+  // 2. Try Gemini / Nano Banana native image models (with locked visual character references attached!)
+  const nanoBananaModels = ["gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-3-pro-image", "gemini-2.5-flash-image"];
+  const validNanoRefs = (referenceImages || [])
+    .filter(r => typeof r === 'string' && r.startsWith('data:image/') && !r.startsWith('data:image/svg'))
+    .slice(0, 3);
+
+  const nanoParts: any[] = [];
+  for (const refDataUrl of validNanoRefs) {
+    const match = refDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (match) {
+      nanoParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+    }
+  }
+  const nanoTextPrompt = validNanoRefs.length > 0
+    ? `STRICT VISUAL CHARACTER & STYLE CONTINUITY: Use the attached reference image(s) as the canonical character and illustration style sheet. Preserve the EXACT same faces, hair, clothing, colors, shoes, and storybook art style while drawing the NEW scene below:\n\n${engineeredPrompt}`
+    : engineeredPrompt;
+  nanoParts.push({ text: nanoTextPrompt });
+
+  let hitQuota429 = false;
+  for (const model of nanoBananaModels) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts: nanoParts }],
         config: {
-          numberOfImages: 1,
-          outputMimeType: 'image/jpeg',
-          aspectRatio: aspectRatio === '16:9' ? '16:9' : aspectRatio === '1:1' ? '1:1' : aspectRatio === '3:4' ? '3:4' : '4:3'
+          responseModalities: [Modality.IMAGE]
         }
       });
-
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Imagen timeout')), 14000)
-      );
-
-      const imgRes: any = await Promise.race([imagenPromise, timeoutPromise]);
-      const bytes = imgRes?.generatedImages?.[0]?.image?.imageBytes;
-      if (bytes) {
-        console.info("Successfully generated Imagen 3 visual!");
-        return `data:image/jpeg;base64,${bytes}`;
+      for (const part of response.candidates?.[0]?.content?.parts || []) {
+        if (part.inlineData?.data) {
+          console.info(`Successfully generated real book illustration via ${model}!`);
+          return `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
+        }
       }
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      if (msg.includes('429') || msg.toLowerCase().includes('quota') || msg.toLowerCase().includes('resource_exhausted')) {
+        hitQuota429 = true;
+      }
+      console.warn(`Nano Banana image model ${model} failed:`, msg.slice(0, 180));
     }
-  } catch (err: any) {
-    console.info("Imagen 3 bypassed or unavailable, transitioning to vector schematic generator:", err?.message || err);
   }
 
-  // 2. Dynamic Bespoke Vector SVG Generation via Gemini 2.5 Flash (Ultra-fast ~1.5s, 100% reliable)
-  try {
-    const isTech = isGuides || isNonFiction;
-    const svgSystemPrompt = `You are a master Technical Systems Architect, Infographic Designer, and Illustrator.
-Generate a complete, standalone, production-grade valid XML SVG image (viewBox="0 0 1200 675", width="1200", height="675") for:
-"${scenePrompt}" (Chapter: "${chapterTitle}").
-Category: ${bookCategory}. Art Style: ${artStyle}.
-
-DESIGN INSTRUCTIONS:
-1. Palette: ${isTech ? (colorMode === 'black_and_white' ? 'Monochrome Blueprint (dark slate #0f172a lines on pure white canvas, precision grid)' : 'Modern Dark Mode Developer Palette (canvas #090d16, containers #1e293b with borders #334155, cyan-400 #22d3ee highlights, indigo-400 #818cf8 accents, emerald-400 #34d399 status pills, clean white #f8fafc text)') : (colorMode === 'black_and_white' ? 'Clean black and white ink line art' : 'Rich, harmonious, vibrant story color palette')}.
-2. Visual Structure:
-   - Top header bar with visual title matching the prompt, status pill, and category badge
-   - 3 to 4 modular cards / architecture blocks representing the components in the prompt
-   - Clean connecting paths, arrows, or flow indicators with markers
-   - Clear legible typography (<text> tags with system-ui or monospace fonts)
-   - Professional decorative vector icons or status chips matching the theme
-3. Output Format: Return ONLY raw XML SVG starting with <svg> and ending with </svg>. No markdown code fences, no introductory or concluding remarks.`;
-
-    const svgTimeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('SVG AI timeout')), 6000)
+  // 3. Do NOT silently return an empty pastel placeholder box when real image generation failed due to quota!
+  if (hitQuota429) {
+    throw new Error(
+      "Gemini bildekvote er oppbrukt (HTTP 429). Legg inn din OpenAI API-nøkkel under User Settings -> Personal API Keys (eller aktiver fakturering på Gemini-nøkkelen) for å generere ekte bokillustrasjoner."
     );
-
-    const svgPromise = ai.models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: [{ parts: [{ text: svgSystemPrompt }] }]
-    });
-
-    const svgRes: any = await Promise.race([svgPromise, svgTimeout]);
-    const rawText = svgRes?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleanUri = sanitizeSvgToDataUri(rawText);
-    if (cleanUri) {
-      console.info("Gemini AI successfully generated custom vector SVG visual for scene!");
-      return cleanUri;
-    }
-  } catch (svgErr) {
-    console.warn("AI dynamic SVG generation skipped or timed out, using procedural blueprint:", svgErr);
   }
 
-  // 3. Guaranteed Immediate Fallback: Category-aware procedural SVG (0ms latency, 100% success)
-  return generateProceduralSceneSvg(scenePrompt, colorMode, artStyle, charactersInScene, bookCategory);
+  // 4. For technical guides only, allow vector diagram fallback
+  if (isGuides) {
+    return generateProceduralSceneSvg(scenePrompt, colorMode, artStyle, charactersInScene, bookCategory);
+  }
+
+  throw new Error(
+    "Kunne ikke generere ekte bokillustrasjon. Sjekk OpenAI- eller Gemini-nøkkelen din under User Settings -> Personal API Keys."
+  );
 }
 
 export function sanitizeSvgToDataUri(rawSvg: string): string {
@@ -3660,8 +4004,8 @@ export function detectManuscriptVisualPlaceholders(content: string): ManuscriptV
     });
   }
 
-  // 2. Bracketed text syntax
-  const bracketRegex = /\[(?:IMAGE|ILLUSTRATION|VISUAL|FIGURE):\s*([^\]]+)\]/gi;
+  // 2. Bracketed text syntax (English + Norwegian)
+  const bracketRegex = /\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):\s*([^\]]+)\]/gi;
   while ((match = bracketRegex.exec(content)) !== null) {
     const description = match[1].trim();
     const placeholderId = 'ph_' + Math.random().toString(36).substring(2, 9);
@@ -3684,7 +4028,8 @@ export async function autoSuggestChapterVisualPlaceholders(
   chapterContent: string,
   chapterTitle: string,
   bookCategory: string,
-  apiKey?: string
+  apiKey?: string,
+  maxVisualsPerChapter: number = 2
 ): Promise<{ updatedContent: string; newPlaceholdersCount: number }> {
   if (!chapterContent || chapterContent.trim() === '') {
     return { updatedContent: chapterContent, newPlaceholdersCount: 0 };
@@ -3692,23 +4037,30 @@ export async function autoSuggestChapterVisualPlaceholders(
   const ai = getAI(apiKey);
   const isGuides = bookCategory === 'guides' || bookCategory === 'white_paper';
 
+  const MAX_VISUALS_PER_CHAPTER = Math.max(1, Math.min(6, Math.round(maxVisualsPerChapter || 2)));
+  const existingVisualMatches = chapterContent.match(/!\[[^\]]*\]\((?:asset:[^)]*|placeholder(?::[^)]*)?|data:image\/[^)]*|\s*)\)|\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):[^\]]+\]/gi) || [];
+  const slotsRemaining = Math.max(0, MAX_VISUALS_PER_CHAPTER - existingVisualMatches.length);
+  if (slotsRemaining === 0) {
+    return { updatedContent: chapterContent, newPlaceholdersCount: 0 };
+  }
+
   const prompt = `You are an elite Book Designer and Visual Information Architect.
-Analyze the following chapter manuscript ("${chapterTitle}") and identify 1 to 3 pivotal moments where an illustrative visual diagram, flowchart, architecture blueprint, or scene visual will provide maximum reader value.
+Analyze the following chapter manuscript ("${chapterTitle}") and identify EXACTLY ${slotsRemaining} pivotal moment${slotsRemaining > 1 ? 's' : ''} (maximum ${MAX_VISUALS_PER_CHAPTER} illustration${MAX_VISUALS_PER_CHAPTER > 1 ? 's' : ''} per chapter) where an illustrative visual will provide maximum reader value.
 
 CHAPTER CONTENT:
 ${chapterContent.slice(0, 9000)}
 
 TASK:
-Pick 1 to 3 distinct paragraphs or sections where inserting a visual adds clarity or narrative depth.
+Pick EXACTLY ${slotsRemaining} distinct paragraph${slotsRemaining > 1 ? 's' : ''} (spaced nicely apart if 2) where inserting a visual adds clarity or narrative depth.
 For each visual moment:
 1. "anchorText": A short, verbatim snippet (15 to 30 characters) from the end of an existing paragraph in the chapter where the visual should be placed immediately after.
-2. "visualDescription": A crisp, highly descriptive prompt for the visual (e.g., "${isGuides ? 'Modern System Architecture Blueprint: Antigravity IDE connected to Gemini CLI and GitHub Actions' : 'Dramatic Scene: Henrik staring at his multi-currency dashboard with disbelief in Oslo'}").
+2. "visualDescription": A crisp, highly descriptive prompt for the visual (NO brackets or parentheses inside the description).
 
-Return a JSON array of objects with keys: "anchorText", "visualDescription". Output ONLY valid JSON.`;
+Return a JSON array of EXACTLY ${slotsRemaining} object(s) with keys: "anchorText", "visualDescription". Output ONLY valid JSON.`;
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.5-flash",
+      model: getPrimaryTextModel(),
       contents: prompt,
       config: {
         responseMimeType: "application/json"
@@ -3724,10 +4076,12 @@ Return a JSON array of objects with keys: "anchorText", "visualDescription". Out
     let updatedContent = chapterContent;
     let placedCount = 0;
 
-    for (const item of suggestions) {
+    for (const item of suggestions.slice(0, slotsRemaining)) {
+      if (placedCount >= slotsRemaining) break;
       if (!item.anchorText || !item.visualDescription) continue;
-      const phId = 'ph_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      const placeholderMarkdown = `\n\n![${item.visualDescription}](placeholder:${phId})\n\n`;
+      const cleanDesc = String(item.visualDescription).replace(/[\[\]\r\n()]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const phId = 'ph_' + Date.now() + '_' + placedCount + '_' + Math.random().toString(36).substring(2, 7);
+      const placeholderMarkdown = `\n\n![${cleanDesc}](placeholder:${phId})\n\n`;
 
       const anchorIdx = updatedContent.indexOf(item.anchorText);
       if (anchorIdx !== -1) {
@@ -3758,6 +4112,276 @@ Return a JSON array of objects with keys: "anchorText", "visualDescription". Out
     return { updatedContent: chapterContent, newPlaceholdersCount: 0 };
   }
 }
+
+export interface SequencedVisualSlot {
+  afterParagraphIndex: number;
+  sceneTitle: string;
+  visualPrompt: string;
+  characterNames: string[];
+  paragraphContext: string;
+}
+
+/**
+ * Strips all existing markdown images, placeholder tags, and bracketed visual cues
+ * so a chapter can be analyzed and illustrated completely fresh in exact story order.
+ */
+export function stripExistingVisualTagsFromChapter(chapterContent: string): string {
+  if (!chapterContent) return '';
+  return chapterContent
+    .replace(/\r\n/g, '\n')
+    .replace(/!\[[^\]]*\]\([^)]*\)/gi, '')
+    .replace(/!\((?:placeholder|asset):[^)]*\)/gi, '')
+    .replace(/\[(?:IMAGE|ILLUSTRATION(?:\s+CUE)?|ILLUSTRASJON|BILDE|VISUAL|FIGURE):[^\]]+\]/gi, '')
+    .replace(/^\s*\((?:asset|placeholder):[a-zA-Z0-9_]+\)\s*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Reads a chapter's clean prose paragraph-by-paragraph and selects EXACTLY `count`
+ * key visual moments in strict chronological / logical story sequence, returning
+ * deterministic paragraph indices so every generated image is placed right after
+ * the exact paragraph it illustrates.
+ */
+export async function planSequencedChapterVisuals(
+  chapterContent: string,
+  chapterTitle: string,
+  count: number,
+  bookCategory: string,
+  knownCharacterNames: string[] = [],
+  apiKey?: string
+): Promise<{ cleanParagraphs: string[]; slots: SequencedVisualSlot[] }> {
+  const cleanProse = stripExistingVisualTagsFromChapter(chapterContent);
+  const cleanParagraphs = cleanProse
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  if (cleanParagraphs.length === 0) {
+    return { cleanParagraphs: [], slots: [] };
+  }
+
+  const targetCount = Math.max(1, Math.min(4, Math.round(count || 2)));
+  const firstProseIdx = cleanParagraphs.length > 1 && /^#/.test(cleanParagraphs[0]) ? 1 : 0;
+  const maxIdx = cleanParagraphs.length - 1;
+
+  const numberedText = cleanParagraphs
+    .map((p, idx) => `[P${idx}] ${p}`)
+    .join('\n\n')
+    .slice(0, 12000);
+
+  const castHint = knownCharacterNames.length > 0
+    ? `KNOWN LOCKED CHARACTERS IN THIS BOOK: ${knownCharacterNames.join(', ')}. Include the exact matching character names from this list in "characterNames" whenever they appear in that scene.`
+    : '';
+
+  const prompt = `You are a master Children's Book / Illustrated Book Art Director and Storyboard Editor.
+Read the following chapter ("${chapterTitle}", category: ${bookCategory}) carefully from start to finish.
+Each paragraph is numbered [P0], [P1], [P2], etc.
+
+CHAPTER PROSE:
+${numberedText}
+
+${castHint}
+
+TASK:
+Select EXACTLY ${targetCount} distinct visual illustration moment${targetCount > 1 ? 's' : ''} in STRICT CHRONOLOGICAL / LOGICAL STORY ORDER (from earlier in the chapter to later in the chapter).
+CRITICAL PLACEMENT RULES:
+1. "afterParagraphIndex" MUST be an integer between ${firstProseIdx} and ${maxIdx}.
+2. Each illustration MUST be placed IMMEDIATELY AFTER the exact paragraph [P#] where that visual action/moment happens in the text (NEVER before it happens, and NEVER out of order!).
+3. If selecting ${targetCount > 1 ? targetCount : 2} moments, spread them naturally across the narrative progression so "afterParagraphIndex" values are strictly increasing.
+4. "sceneTitle": Short, clear title of the exact story beat (3-8 words, matching the chapter's language).
+5. "visualPrompt": Rich, vivid illustration prompt describing ONLY what is happening in that exact paragraph — characters' exact actions, poses, facial expressions, objects/props, lighting, and setting. NO brackets [] or parentheses ().
+6. "characterNames": Array of character names actually present in that specific scene.
+
+Return ONLY a valid JSON array of EXACTLY ${targetCount} object(s) with keys: "afterParagraphIndex", "sceneTitle", "visualPrompt", "characterNames".`;
+
+  const ai = getAI(apiKey);
+  try {
+    const response = await withRetry(() => ai.models.generateContent({
+      model: getPrimaryTextModel(),
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json"
+      }
+    }), !!apiKey);
+
+    const raw = (response.text || "[]").replace(/```json/gi, '').replace(/```/g, '').trim();
+    const parsed = JSON.parse(raw);
+
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const normalizedSlots: SequencedVisualSlot[] = parsed
+        .slice(0, targetCount)
+        .map((item: any, idx: number) => {
+          const fallbackIdx = Math.min(
+            maxIdx,
+            Math.max(
+              firstProseIdx,
+              firstProseIdx + Math.floor(((idx + 1) * (maxIdx - firstProseIdx + 1)) / (targetCount + 1))
+            )
+          );
+          const rawIdx = typeof item.afterParagraphIndex === 'number' ? Math.round(item.afterParagraphIndex) : fallbackIdx;
+          const clampedIdx = Math.min(maxIdx, Math.max(firstProseIdx, rawIdx));
+          const cleanPrompt = String(item.visualPrompt || item.sceneTitle || cleanParagraphs[clampedIdx].slice(0, 180))
+            .replace(/[\[\]\r\n()]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const ctxStart = Math.max(firstProseIdx, clampedIdx - 1);
+          const ctxEnd = Math.min(maxIdx, clampedIdx + 1);
+          const paragraphContext = cleanParagraphs.slice(ctxStart, ctxEnd + 1).join(' ').slice(0, 900);
+
+          return {
+            afterParagraphIndex: clampedIdx,
+            sceneTitle: String(item.sceneTitle || `Scene ${idx + 1}`).trim(),
+            visualPrompt: cleanPrompt,
+            characterNames: Array.isArray(item.characterNames) ? item.characterNames.map((n: any) => String(n).trim()).filter(Boolean) : [],
+            paragraphContext
+          };
+        })
+        .sort((a, b) => a.afterParagraphIndex - b.afterParagraphIndex);
+
+      // Deduplicate identical paragraph indices so two images aren't stacked back-to-back if avoidable
+      for (let i = 1; i < normalizedSlots.length; i++) {
+        if (normalizedSlots[i].afterParagraphIndex <= normalizedSlots[i - 1].afterParagraphIndex) {
+          if (normalizedSlots[i - 1].afterParagraphIndex + 1 <= maxIdx) {
+            normalizedSlots[i].afterParagraphIndex = normalizedSlots[i - 1].afterParagraphIndex + 1;
+          }
+        }
+      }
+
+      return { cleanParagraphs, slots: normalizedSlots };
+    }
+  } catch (e) {
+    console.error("planSequencedChapterVisuals failed, using deterministic paragraph fallback:", e);
+  }
+
+  // Deterministic evenly spaced fallback so auto-illustration never fails silently
+  const fallbackSlots: SequencedVisualSlot[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const pIdx = Math.min(
+      maxIdx,
+      Math.max(
+        firstProseIdx,
+        firstProseIdx + Math.floor(((i + 1) * (maxIdx - firstProseIdx + 1)) / (targetCount + 1))
+      )
+    );
+    const para = cleanParagraphs[pIdx];
+    fallbackSlots.push({
+      afterParagraphIndex: pIdx,
+      sceneTitle: `${chapterTitle} — Moment ${i + 1}`,
+      visualPrompt: para.replace(/[\[\]\r\n()]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320),
+      characterNames: knownCharacterNames.filter(name => para.toLowerCase().includes(name.toLowerCase().split(' ')[0])),
+      paragraphContext: para.slice(0, 700)
+    });
+  }
+
+  return { cleanParagraphs, slots: fallbackSlots };
+}
+
+export interface EditorialAutoFix {
+  id: string;
+  chapterId: string;
+  chapterTitle: string;
+  category: 'logic' | 'consistency' | 'language' | 'formatting';
+  severity: 'high' | 'medium' | 'low';
+  issueSummary: string;
+  exactTarget: string;
+  replacement: string;
+  applied?: boolean;
+}
+
+/**
+ * Performs a full cross-chapter editorial audit (logic, plot continuity, clothing/season
+ * consistency, language/typos, and stray formatting artifacts) and returns verified,
+ * exact surgical find-and-replace patches that can be applied in 1 click without touching
+ * any embedded illustrations.
+ */
+export async function auditManuscriptForAutoFixes(
+  chapters: { id: string; title: string; content: string }[],
+  bookTitle: string = 'Untitled Book',
+  language: string = 'English',
+  apiKey?: string
+): Promise<EditorialAutoFix[]> {
+  const validChapters = chapters.filter(c => c.content && c.content.trim().length > 20);
+  if (validChapters.length === 0) return [];
+
+  // Build compact full-manuscript dump with chapter IDs, stripping only base64 data URIs if any
+  const manuscriptDump = validChapters
+    .map((ch, idx) => {
+      const safeContent = ch.content.replace(/data:image\/[^)]+/g, 'data:image/...');
+      return `=== CHAPTER ${idx + 1} | ID: ${ch.id} | TITLE: ${ch.title} ===\n${safeContent}`;
+    })
+    .join('\n\n')
+    .slice(0, 120000);
+
+  const prompt = `You are a world-class senior book editor, continuity supervisor, and proofreader.
+Read the ENTIRE manuscript of "${bookTitle}" (Language: ${language}) carefully from Chapter 1 to the final chapter.
+
+MANUSCRIPT:
+${manuscriptDump}
+
+AUDIT CHECKLIST — Find real, concrete issues across ALL chapters:
+1. "logic": Plot holes, characters knowing things they shouldn't know yet, characters forgetting they have/stole an item, forgotten errands or unresolved contradictions.
+2. "consistency": Clothing/footwear/coat fit changing mid-scene, season/weather contradicting earlier chapters (e.g. summer vs autumn), character name spelling or hyphenation inconsistencies.
+3. "language": Typos, misspelled words, unnatural phrasing, awkward idioms, or grammar errors (keep the author's creative voice and playful style intact!).
+4. "formatting": Stray punctuation on its own line (like a lone "!" or "/"), leftover markdown artifacts, or duplicate headings.
+
+CRITICAL RULES FOR PATCHES:
+- Return ONLY high-confidence, genuinely helpful fixes (up to 20 best fixes). Do NOT nitpick stylistic choices that already work well.
+- "exactTarget" MUST be a VERBATIM substring copied EXACTLY from that chapter's text (10 to 260 characters long, enough context to be unique in that chapter).
+- "replacement" MUST be the exact drop-in replacement text for "exactTarget".
+- NEVER include or modify any markdown image tag like "![...](asset:...)" or "![...](placeholder:...)".
+- Write "issueSummary" clearly in the manuscript's language (${language}).
+
+Return ONLY a valid JSON array of objects with keys:
+"chapterId", "category" ("logic"|"consistency"|"language"|"formatting"), "severity" ("high"|"medium"|"low"), "issueSummary", "exactTarget", "replacement".`;
+
+  const ai = getAI(apiKey);
+  const response = await withRetry(() => ai.models.generateContent({
+    model: getPrimaryTextModel(),
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json"
+    }
+  }), !!apiKey);
+
+  const raw = (response.text || '[]').replace(/```json/gi, '').replace(/```/g, '').trim();
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+
+  const chapterMap = new Map(validChapters.map(c => [c.id, c]));
+  const verified: EditorialAutoFix[] = [];
+
+  parsed.forEach((item: any, idx: number) => {
+    const ch = chapterMap.get(String(item.chapterId || ''));
+    const target = typeof item.exactTarget === 'string' ? item.exactTarget : '';
+    const replacement = typeof item.replacement === 'string' ? item.replacement : '';
+    if (!ch || !target || target === replacement) return;
+    // Protect embedded illustration tags from ever being modified
+    if (/!\[[^\]]*\]\((?:asset:|placeholder:|data:image)/i.test(target)) return;
+    // Verify exact substring match exists in chapter content so 1-click apply always succeeds
+    if (!ch.content.includes(target)) return;
+
+    const validCats = ['logic', 'consistency', 'language', 'formatting'];
+    const validSev = ['high', 'medium', 'low'];
+    verified.push({
+      id: `fix_${Date.now()}_${idx}`,
+      chapterId: ch.id,
+      chapterTitle: ch.title,
+      category: validCats.includes(item.category) ? item.category : 'language',
+      severity: validSev.includes(item.severity) ? item.severity : 'medium',
+      issueSummary: String(item.issueSummary || 'Suggested editorial improvement').trim(),
+      exactTarget: target,
+      replacement,
+      applied: false
+    });
+  });
+
+  // Sort high severity first
+  const sevOrder = { high: 0, medium: 1, low: 2 };
+  return verified.sort((a, b) => sevOrder[a.severity] - sevOrder[b.severity]);
+}
+
+
 
 
 

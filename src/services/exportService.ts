@@ -9,6 +9,7 @@ import {
   Footer, 
   SectionType,
   PageNumber,
+  PageOrientation,
   ImageRun
 } from "docx";
 import JSZip from "jszip";
@@ -229,6 +230,17 @@ function parseChapterMarkdownToDocx(markdown: string, maxImgWidthPx = 420): Para
       const trimmedLine = line.trim();
       if (!trimmedLine) continue;
 
+      // Manual Page Break ([NY SIDE] / [PAGEBREAK] / <!-- pagebreak -->)
+      if (/^(?:\[NY\s+SIDE\]|\[PAGE\s*BREAK\]|<!--\s*pagebreak\s*-->)$/i.test(trimmedLine)) {
+        paragraphs.push(
+          new Paragraph({
+            children: [new PageBreak()]
+          })
+        );
+        isFirstBodyParagraph = true;
+        continue;
+      }
+
       // Heading 1 (# Heading)
       if (trimmedLine.startsWith('# ')) {
         const text = trimmedLine.replace(/^#\s+/, '');
@@ -402,6 +414,7 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
           size: {
             width: `${trim.widthInInches}in`,
             height: `${trim.heightInInches}in`,
+            orientation: trim.widthInInches > trim.heightInInches ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
           },
           margin: {
             top: 0,
@@ -430,6 +443,8 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
     });
   }
 
+  const labels = getExportLabels(bookDetails?.language);
+
   // 2. FRONT MATTER SECTION (Title Page, Copyright, Contents)
   sections.push({
     properties: {
@@ -437,6 +452,7 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
         size: {
           width: `${trim.widthInInches}in`,
           height: `${trim.heightInInches}in`,
+          orientation: trim.widthInInches > trim.heightInInches ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
         },
         margin: {
           top: `${trim.marginTop}in`,
@@ -449,7 +465,7 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
     children: [
       // Title Page
       new Paragraph({
-        text: (bookDetails?.title || "Untitled").toUpperCase(),
+        text: (bookDetails?.title || labels.untitled).toUpperCase(),
         heading: HeadingLevel.TITLE,
         alignment: AlignmentType.CENTER,
         spacing: { before: 2000, after: 200 },
@@ -463,7 +479,7 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
         })
       ] : []),
       new Paragraph({
-        text: `By ${bookDetails?.authorName || "Author"}`,
+        text: `${labels.by} ${bookDetails?.authorName || labels.authorFallback}`,
         alignment: AlignmentType.CENTER,
         spacing: { before: 1000 },
       }),
@@ -472,16 +488,16 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
       
       // Copyright Page
       new Paragraph({
-        text: `Copyright © ${new Date().getFullYear()} ${bookDetails?.authorName || "Author"}`,
+        text: `${labels.copyright} © ${new Date().getFullYear()} ${bookDetails?.authorName || labels.authorFallback}`,
         alignment: AlignmentType.CENTER,
         spacing: { before: 3000, after: 200 },
       }),
       new Paragraph({
-        text: "All rights reserved.",
+        text: labels.allRightsReserved,
         alignment: AlignmentType.CENTER,
       }),
       new Paragraph({
-        text: "No part of this book may be reproduced or transmitted in any form or by any means, electronic or mechanical, including photocopying, recording, or by any information storage and retrieval system, without permission in writing from the publisher.",
+        text: labels.copyrightNotice,
         alignment: AlignmentType.CENTER,
         spacing: { before: 400 },
       }),
@@ -497,16 +513,20 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
 
       // Table of Contents
       new Paragraph({
-        text: "Contents",
+        text: labels.contents,
         heading: HeadingLevel.HEADING_1,
         alignment: AlignmentType.CENTER,
         spacing: { after: 400 },
       }),
       ...chapters
-        .filter(c => !c.title.toLowerCase().includes('table of contents') && !c.title.toLowerCase().includes('contents'))
+        .filter(c => {
+          const lower = c.title.toLowerCase();
+          return !lower.includes('table of contents') && !lower.includes('contents') && !lower.includes('innholdsfortegnelse') && !lower.includes('innhaldsliste');
+        })
         .map((chapter, idx) => {
-          const isAuthor = chapter.title.toLowerCase().includes('about the author');
-          const titleText = isAuthor ? "About the Author" : (chapter.title || `Chapter ${idx + 1}`);
+          const lower = chapter.title.toLowerCase();
+          const isAuthor = lower.includes('about the author') || lower.includes('om forfatteren') || lower.includes('om forfattaren');
+          const titleText = isAuthor ? labels.aboutAuthor : (chapter.title || `${labels.chapter} ${idx + 1}`);
           return new Paragraph({
             children: [
               new TextRun({
@@ -532,6 +552,7 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
         size: {
           width: `${trim.widthInInches}in`,
           height: `${trim.heightInInches}in`,
+          orientation: trim.widthInInches > trim.heightInInches ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
         },
         margin: {
           top: `${trim.marginTop}in`,
@@ -561,8 +582,11 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
     children: [
       ...(() => {
         const illustrationsList = bookDetails?.chapterIllustrations || (chapters as any).chapterIllustrations || [];
-        return filteredChapters.filter(ch => !ch.title.toLowerCase().includes('about the author')).flatMap((chapter, idx) => {
-          const chapterTitle = chapter.title || `Chapter ${idx + 1}`;
+        return filteredChapters.filter(ch => {
+          const lower = ch.title.toLowerCase();
+          return !lower.includes('about the author') && !lower.includes('om forfatteren') && !lower.includes('om forfattaren');
+        }).flatMap((chapter, idx) => {
+          const chapterTitle = chapter.title || `${labels.chapter} ${idx + 1}`;
           const chapterContent = resolveMarkdownAssetImages(chapter.content || "", illustrationsList);
           const parsedDocxParagraphs = parseChapterMarkdownToDocx(chapterContent, maxInlineImgWidthPx);
 
@@ -580,14 +604,17 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
       })(),
 
       ...(() => {
-        const authorChapter = filteredChapters.find(ch => ch.title.toLowerCase().includes('about the author'));
+        const authorChapter = filteredChapters.find(ch => {
+          const lower = ch.title.toLowerCase();
+          return lower.includes('about the author') || lower.includes('om forfatteren') || lower.includes('om forfattaren');
+        });
         const illustrationsList = bookDetails?.chapterIllustrations || (chapters as any).chapterIllustrations || [];
         const authorContent = resolveMarkdownAssetImages(bookDetails?.aboutAuthor || authorChapter?.content || "", illustrationsList);
         if (!authorContent) return [];
 
         return [
           new Paragraph({
-            text: "ABOUT THE AUTHOR",
+            text: labels.aboutAuthor.toUpperCase(),
             heading: HeadingLevel.HEADING_1,
             alignment: AlignmentType.CENTER,
             spacing: { before: 800, after: 400 },
@@ -623,9 +650,79 @@ export async function createDocxBlobAndTrim(bookDetails: any, chapters: Chapter[
   return { blob, trim };
 }
 
+export function resolveIsoLanguageCode(language?: string): string {
+  const norm = (language || 'en').trim().toLowerCase();
+  if (norm === 'nn' || norm.includes('nynorsk')) return 'nn';
+  if (norm === 'nb' || norm === 'no' || norm.includes('norwegian') || norm.includes('norsk') || norm.includes('bokmål') || norm.includes('bokmal')) return 'nb';
+  if (norm.startsWith('en')) return 'en';
+  if (norm.startsWith('sv') || norm.includes('swedish') || norm.includes('svensk')) return 'sv';
+  if (norm.startsWith('da') || norm.includes('danish') || norm.includes('dansk')) return 'da';
+  if (norm.startsWith('fi') || norm.includes('finnish')) return 'fi';
+  if (norm.startsWith('de') || norm.includes('german') || norm.includes('deutsch')) return 'de';
+  if (norm.startsWith('fr') || norm.includes('french') || norm.includes('français')) return 'fr';
+  if (norm.startsWith('es') || norm.includes('spanish') || norm.includes('español')) return 'es';
+  if (norm.startsWith('it') || norm.includes('italian')) return 'it';
+  if (norm.startsWith('pt') || norm.includes('portuguese')) return 'pt';
+  if (norm.startsWith('nl') || norm.includes('dutch')) return 'nl';
+  if (norm.startsWith('ja') || norm.includes('japanese')) return 'ja';
+  if (norm.startsWith('ko') || norm.includes('korean')) return 'ko';
+  if (norm.startsWith('zh') || norm.includes('chinese')) return 'zh';
+  return /^[a-z]{2,3}(-[a-zA-Z]{2,4})?$/.test(norm) ? norm : 'en';
+}
+
+function getExportLabels(language?: string) {
+  const iso = resolveIsoLanguageCode(language);
+  if (iso === 'nn') {
+    return {
+      iso,
+      by: 'Av',
+      authorFallback: 'Forfattar',
+      untitled: 'Utan tittel',
+      copyright: 'Opphavsrett',
+      allRightsReserved: 'Alle rettar er atterhaldne.',
+      copyrightNotice: 'Ingen del av denne boka kan kopierast, lagrast eller vidareformidlast i noka form eller på nokon måte utan skriftleg samtykke frå forfattaren eller forlaget.',
+      contents: 'Innhald',
+      tableOfContents: 'Innhaldsliste',
+      cover: 'Omslag',
+      chapter: 'Kapittel',
+      aboutAuthor: 'Om forfattaren',
+    };
+  }
+  if (iso === 'nb') {
+    return {
+      iso,
+      by: 'Av',
+      authorFallback: 'Forfatter',
+      untitled: 'Uten tittel',
+      copyright: 'Opphavsrett',
+      allRightsReserved: 'Alle rettigheter forbeholdt.',
+      copyrightNotice: 'Ingen del av denne boken kan kopieres, lagres eller overføres i noen form eller på noen måte uten skriftlig samtykke fra forfatteren eller forlaget.',
+      contents: 'Innhold',
+      tableOfContents: 'Innholdsfortegnelse',
+      cover: 'Omslag',
+      chapter: 'Kapittel',
+      aboutAuthor: 'Om forfatteren',
+    };
+  }
+  return {
+    iso,
+    by: 'By',
+    authorFallback: 'Author',
+    untitled: 'Untitled',
+    copyright: 'Copyright',
+    allRightsReserved: 'All rights reserved.',
+    copyrightNotice: 'No part of this book may be reproduced or transmitted in any form or by any means, electronic or mechanical, including photocopying, recording, or by any information storage and retrieval system, without permission in writing from the publisher.',
+    contents: 'Contents',
+    tableOfContents: 'Table of Contents',
+    cover: 'Cover',
+    chapter: 'Chapter',
+    aboutAuthor: 'About the Author',
+  };
+}
+
 export async function exportToDocx(bookDetails: any, chapters: Chapter[], coverUrl?: string | null) {
   const { blob, trim } = await createDocxBlobAndTrim(bookDetails, chapters, coverUrl);
-  const safeTitle = (bookDetails?.title || "Untitled_Book").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeTitle = (bookDetails?.title || "Untitled_Book").replace(/[^a-zA-Z0-9æøåÆØÅ_-]/g, "_");
   const filename = `${safeTitle}_KDP_${trim.widthInInches}x${trim.heightInInches}.docx`;
   
   const url = URL.createObjectURL(blob);
@@ -650,9 +747,10 @@ function escapeXml(unsafe: string): string {
 
 export async function createEpubBlob(bookDetails: any, chapters: Chapter[], coverUrl?: string | null): Promise<Blob> {
   const zip = new JSZip();
-  const bookTitle = bookDetails?.title || "Untitled Book";
-  const authorName = bookDetails?.authorName || "Anonymous";
-  const language = bookDetails?.language || "en";
+  const labels = getExportLabels(bookDetails?.language);
+  const bookTitle = bookDetails?.title || labels.untitled;
+  const authorName = bookDetails?.authorName || labels.authorFallback;
+  const language = labels.iso;
   const bookId = `urn:uuid:${Math.random().toString(36).substring(2, 10)}-${Date.now()}`;
 
   const validChapters = chapters.filter(ch => ch.title && (ch.content || "").trim());
@@ -743,7 +841,7 @@ p.first-paragraph {
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${language}">
 <head>
-  <title>Cover</title>
+  <title>${escapeXml(labels.cover)}</title>
   <link rel="stylesheet" type="text/css" href="styles.css"/>
   <style>body { padding:0; margin:0; text-align:center; }</style>
 </head>
@@ -810,12 +908,12 @@ ${bodyHtml}
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${language}">
 <head>
-  <title>Table of Contents</title>
+  <title>${escapeXml(labels.tableOfContents)}</title>
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
   <nav epub:type="toc" id="toc">
-    <h1>Table of Contents</h1>
+    <h1>${escapeXml(labels.tableOfContents)}</h1>
     <ol>
       ${validChapters.map((ch, idx) => `<li><a href="chapter_${idx + 1}.xhtml">${escapeXml(ch.title)}</a></li>`).join('\n      ')}
     </ol>

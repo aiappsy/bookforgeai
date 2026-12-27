@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import Markdown from 'react-markdown';
 import { UserProfile } from '../services/firebase';
+import { chatWithSupportAssistant } from '../services/geminiService';
 
 interface Message {
   id: string;
@@ -89,26 +90,19 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
         text: m.text
       }));
 
-      const res = await fetch('/api/support/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: historyForApi,
-          userContext: {
-            email: userProfile?.email || 'Guest User',
-            plan: userProfile?.plan || 'Free',
-            bookCount
-          }
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Support service unavailable');
+      const replyText = await chatWithSupportAssistant(
+        historyForApi,
+        {
+          email: userProfile?.email || 'Guest User',
+          plan: 'BYOK',
+          bookCount
+        }
+      );
 
       const botMsg: Message = {
         id: `bot_${Date.now()}`,
         role: 'assistant',
-        text: data.text || "I'm here to help! Ask me anything about writing, formatting, or publishing with manus.",
+        text: replyText || "I'm here to help! Ask me anything about writing, formatting, or publishing with manus.",
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
 
