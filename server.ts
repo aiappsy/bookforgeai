@@ -3,6 +3,8 @@ import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
+import { requireAuth, rateLimit, safeFetch, passcodeMatches } from "./server/security";
+import { registerPayments } from "./server/payments";
 
 dotenv.config();
 
@@ -11,7 +13,7 @@ const __dirname = path.dirname(__filename);
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -65,7 +67,7 @@ async function startServer() {
   });
 
   // AI Support Assistant Endpoint (Server-Side Gemini API)
-  app.post("/api/support/chat", async (req, res) => {
+  app.post("/api/support/chat", requireAuth, rateLimit(20), async (req, res) => {
     const { messages, userContext } = req.body;
 
     try {
@@ -99,7 +101,7 @@ KEY APP FEATURES YOU ARE AN EXPERT IN:
    - Generates Amazon KDP-ready cover bundles.
 
 3. **Audiobook Synthesis Studio**:
-   - Converts manuscripts into high-quality spoken audiobooks using Gemini TTS voices (Kore, Puck, Fenrir, Zephyr, Charon) or ElevenLabs integration.
+   - Converts manuscripts into high-quality spoken audiobooks using Gemini TTS voices (Kore, Puck, Fenrir, Zephyr, Charon) or the local VoiceStudio TTS server.
 
 4. **Anti-AI Humanizer Studio**:
    - Analyzes AI detection scores and rewrites text with human burstiness, varied sentence lengths, and natural flow to pass AI detectors.
@@ -147,13 +149,12 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Plan: ${user
   });
 
   // Fetch URL proxy
-  app.post("/api/fetch-url", async (req, res) => {
+  app.post("/api/fetch-url", requireAuth, rateLimit(20), async (req, res) => {
     const { url } = req.body;
     if (!url) return res.status(400).json({ error: "Missing url" });
 
     try {
-      const response = await fetch(url);
-      const html = await response.text();
+      const html = await safeFetch(url);
       
       // Basic text extraction using cheerio
       const cheerio = await import("cheerio");
@@ -176,7 +177,7 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Plan: ${user
       clientSecret: process.env.PAYPAL_CLIENT_SECRET || "",
       mode: (process.env.PAYPAL_MODE as "sandbox" | "live") || "sandbox"
     },
-    ownerPasscode: process.env.ADMIN_PASSCODE || "admin123", // Default admin security passcode
+    ownerPasscode: process.env.ADMIN_PASSCODE || "", // Empty = admin access disabled
     currency: "USD",
     currencySymbol: "$",
     tiers: {
@@ -254,19 +255,13 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Plan: ${user
     });
   });
 
-  // Helper function to check admin passcode authorization
-  const isAuthorizedAdmin = (req: express.Request): boolean => {
-    const headerPasscode = req.headers["x-admin-passcode"];
-    const bodyPasscode = req.body?.passcode;
-    const queryPasscode = req.query?.passcode;
-    const passcode = headerPasscode || bodyPasscode || queryPasscode;
-    return Boolean(passcode && passcode === appOwnerConfig.ownerPasscode);
-  };
+  const isAuthorizedAdmin = (req: express.Request): boolean =>
+    passcodeMatches(req.headers["x-admin-passcode"] || req.body?.passcode, appOwnerConfig.ownerPasscode);
 
-  // Verify Admin Security Passcode Endpoint
+  app.use(["/api/admin", "/api/paypal/admin-settings", "/api/paypal/test-connection"], rateLimit(20));
+
   app.post("/api/admin/verify-passcode", (req, res) => {
-    const { passcode } = req.body;
-    if (passcode && passcode === appOwnerConfig.ownerPasscode) {
+    if (passcodeMatches(req.body?.passcode, appOwnerConfig.ownerPasscode)) {
       return res.json({ authenticated: true, message: "Admin access granted" });
     }
     return res.status(401).json({ authenticated: false, error: "Invalid Admin Passcode" });
@@ -281,8 +276,8 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Plan: ${user
     if (!currentPasscode || currentPasscode !== appOwnerConfig.ownerPasscode) {
       return res.status(400).json({ error: "Current admin passcode is incorrect" });
     }
-    if (!newPasscode || newPasscode.trim().length < 4) {
-      return res.status(400).json({ error: "New passcode must be at least 4 characters long" });
+    if (!newPasscode || newPasscode.trim().length < 12) {
+      return res.status(400).json({ error: "New passcode must be at least 12 characters long" });
     }
     appOwnerConfig.ownerPasscode = newPasscode.trim();
     console.log("[Owner Admin] Admin security passcode updated");
@@ -420,130 +415,7 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Plan: ${user
     }
   });
 
-  app.post("/api/paypal/create-subscription", async (req, res) => {
-    const { userId, userEmail, planName } = req.body;
-
-    if (!userId) {
-      return res.status(400).json({ error: "User ID is required" });
-    }
-
-    const clientId = appOwnerConfig.paypal.clientId;
-    const clientSecret = appOwnerConfig.paypal.clientSecret;
-    const paypalMode = appOwnerConfig.paypal.mode;
-    const planId = planName === "agency"
-      ? (appOwnerConfig.tiers.agency.planId || "P-AGENCY-PLAN-ID")
-      : (appOwnerConfig.tiers.pro.planId || "P-PRO-PLAN-ID");
-
-    // Live or Sandbox API call if credentials present
-    if (clientId && clientSecret && !clientId.startsWith("test_")) {
-      try {
-        const baseUrl = paypalMode === "live"
-          ? "https://api-m.paypal.com"
-          : "https://api-m.sandbox.paypal.com";
-
-        // Get Access Token
-        const authHeader = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-        const authRes = await fetch(`${baseUrl}/v1/oauth2/token`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Basic ${authHeader}`,
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
-          body: "grant_type=client_credentials"
-        });
-
-        const authData = await authRes.json();
-        if (!authRes.ok) {
-          throw new Error(authData.error_description || "PayPal OAuth token generation failed");
-        }
-
-        const accessToken = authData.access_token;
-
-        // Create Subscription
-        const subRes = await fetch(`${baseUrl}/v1/billing/subscriptions`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-          },
-          body: JSON.stringify({
-            plan_id: planId,
-            custom_id: userId,
-            subscriber: {
-              email_address: userEmail
-            },
-            application_context: {
-              brand_name: "manus AI Publishing",
-              locale: "en-US",
-              shipping_preference: "NO_SHIPPING",
-              user_action: "SUBSCRIBE_NOW"
-            }
-          })
-        });
-
-        const subData = await subRes.json();
-        if (!subRes.ok) {
-          throw new Error(subData.message || "Failed to create PayPal subscription");
-        }
-
-        const approveLink = subData.links?.find((l: any) => l.rel === "approve")?.href;
-        return res.json({
-          subscriptionId: subData.id,
-          approveUrl: approveLink,
-          mode: paypalMode
-        });
-      } catch (err: any) {
-        console.error("PayPal Subscription Creation Error:", err);
-        return res.status(500).json({ error: err.message || "Failed to initialize PayPal subscription" });
-      }
-    }
-
-    // Development / Demo Simulation Mode
-    return res.json({
-      subscriptionId: `SUB-SIMULATED-${Date.now()}`,
-      approveUrl: null,
-      mode: "test",
-      message: "PayPal sandbox/test mode active: Plan upgraded in test mode",
-      simulatedPlan: planName || "pro"
-    });
-  });
-
-  app.post("/api/paypal/verify-subscription", async (req, res) => {
-    const { subscriptionId, userId, planName } = req.body;
-    console.log(`[PayPal Subscription Verified]: ID ${subscriptionId} for User ${userId} (${planName})`);
-    return res.json({ success: true, subscriptionId, userId, plan: planName || "pro", status: "active" });
-  });
-
-  app.post("/api/paypal/webhook", async (req, res) => {
-    try {
-      const event = req.body;
-      const eventType = event?.event_type;
-      const resource = event?.resource || {};
-      const customId = resource?.custom_id;
-
-      console.log(`[PayPal Webhook Received]: ${eventType} for Custom ID ${customId}`);
-
-      if (customId) {
-        let status = "active";
-        let plan = "pro";
-
-        if (eventType === "BILLING.SUBSCRIPTION.CANCELLED" || eventType === "BILLING.SUBSCRIPTION.EXPIRED" || eventType === "BILLING.SUBSCRIPTION.SUSPENDED") {
-          status = "canceled";
-          plan = "free";
-        } else if (eventType === "BILLING.SUBSCRIPTION.ACTIVATED" || eventType === "PAYMENT.SALE.COMPLETED") {
-          status = "active";
-        }
-
-        return res.json({ success: true, userId: customId, eventType, plan, status });
-      }
-
-      res.json({ received: true });
-    } catch (err: any) {
-      console.error("PayPal Webhook Error:", err);
-      res.status(500).json({ error: "Webhook processing error" });
-    }
-  });
+  registerPayments(app, appOwnerConfig);
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {

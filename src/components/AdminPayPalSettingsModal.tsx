@@ -439,7 +439,7 @@ export const AdminPayPalSettingsModal: React.FC<AdminPayPalSettingsModalProps> =
                     type={showPasscode ? 'text' : 'password'}
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
-                    placeholder="Enter admin passcode (default: admin123)"
+                    placeholder="Enter admin passcode"
                     className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                     autoFocus
                   />
@@ -451,9 +451,6 @@ export const AdminPayPalSettingsModal: React.FC<AdminPayPalSettingsModalProps> =
                     {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-                <span className="text-[10px] text-zinc-400 mt-1 block">
-                  Default passcode: <code className="font-mono text-zinc-700 font-bold bg-zinc-100 px-1 py-0.5 rounded">admin123</code>
-                </span>
               </div>
 
               <button

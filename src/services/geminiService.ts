@@ -2738,7 +2738,7 @@ export interface CharacterRosterItem {
   age_group: 'child' | 'young_adult' | 'adult' | 'elderly';
   vocal_tone: string;
   recommended_accent: string;
-  suggested_elevenlabs_voice: string;
+  suggested_voice: string;
   assigned_voice_id?: string;
   description?: string;
   color_theme?: string;
@@ -2839,7 +2839,7 @@ export async function convertManuscriptToAudiobookScriptJSON(
 ): Promise<AudiobookConversionJSON> {
   const ai = getAI(apiKey);
 
-  const prompt = `You are an ACX Master Audio Director, ElevenLabs Voice Casting Specialist, and Literary Parsing Engine.
+  const prompt = `You are an ACX Master Audio Director, VoiceStudio Voice Casting Specialist, and Literary Parsing Engine.
 TASK: Convert raw manuscript chapter text into a high-fidelity, studio-grade audiobook script formatted for multi-character text-to-speech synthesis and ACX master standards.
 
 Book Title: ${bookDetails.title || 'Untitled'}
@@ -2894,10 +2894,10 @@ PERFORM THE FOLLOWING COMPREHENSIVE DIRECTORIAL TASKS:
                 age_group: { type: Type.STRING },
                 vocal_tone: { type: Type.STRING },
                 recommended_accent: { type: Type.STRING },
-                suggested_elevenlabs_voice: { type: Type.STRING },
+                suggested_voice: { type: Type.STRING },
                 color_theme: { type: Type.STRING }
               },
-              required: ["character_id", "name", "gender", "age_group", "vocal_tone", "recommended_accent", "suggested_elevenlabs_voice"]
+              required: ["character_id", "name", "gender", "age_group", "vocal_tone", "recommended_accent", "suggested_voice"]
             }
           },
           pronunciation_lexicon: {

@@ -1,3 +1,4 @@
+import { apiFetch } from '../services/apiFetch';
 import React, { useState, useEffect } from 'react';
 import {
   Sparkles,
@@ -15,7 +16,7 @@ import {
   Info,
   CheckCircle2
 } from 'lucide-react';
-import { UserProfile, updateUserPlan, PLAN_LIMITS } from '../services/firebase';
+import { UserProfile, PLAN_LIMITS } from '../services/firebase';
 
 import { AdminPayPalSettingsModal } from './AdminPayPalSettingsModal';
 
@@ -72,17 +73,16 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
     try {
       if (planKey === 'free') {
-        if (userProfile?.uid) {
-          const updated = await updateUserPlan(userProfile.uid, 'free');
-          onPlanUpdated(updated);
-        }
-        setPaymentSuccess('Downgraded to Free tier');
-        setLoadingPlan(null);
+        const res = await apiFetch('/api/paypal/cancel-subscription', { method: 'POST' });
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.error || 'Could not cancel the subscription');
+        onPlanUpdated(body.profile);
+        setPaymentSuccess('Subscription cancelled');
         return;
       }
 
       // Request PayPal Subscription link/approval
-      const response = await fetch('/api/paypal/create-subscription', {
+      const response = await apiFetch('/api/paypal/create-subscription', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -98,17 +98,8 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         throw new Error(data.error || 'Failed to initiate PayPal subscription');
       }
 
-      if (data.approveUrl) {
-        // Redirect user to PayPal hosted subscription approval page
-        window.location.href = data.approveUrl;
-      } else {
-        // Test / Sandbox mode direct upgrade for instant demonstration
-        if (userProfile?.uid) {
-          const updated = await updateUserPlan(userProfile.uid, planKey);
-          onPlanUpdated(updated);
-        }
-        setPaymentSuccess(`Successfully upgraded to ${planKey.toUpperCase()} tier via PayPal!`);
-      }
+      if (!data.approveUrl) throw new Error('PayPal did not return an approval link');
+      window.location.href = data.approveUrl;
     } catch (err: any) {
       console.error(err);
       setError(err.message || 'PayPal payment initialization failed');
@@ -318,7 +309,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   </li>
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span><strong>Audiobook Synthesis</strong> & ElevenLabs integration</span>
+                    <span><strong>Audiobook Synthesis</strong> with VoiceStudio local TTS</span>
                   </li>
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-blue-600 shrink-0" />

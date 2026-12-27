@@ -87,11 +87,15 @@ service cloud.firestore {
       allow list: if false; // Should only perform target lookups
       allow create: if isAuthenticated() && isValidId(userId) && isOwner(userId) &&
                        isValidId(settingId) && settingId == 'config' &&
-                       isValidUserSettings(incoming());
+                       isValidUserSettings(incoming()) &&
+                       incoming().keys().hasOnly(['profile', 'prompts', 'customApiKey']) &&
+                       (!('profile' in incoming()) || (
+                         incoming().profile.plan == 'free' &&
+                         incoming().profile.monthlyAIWordLimit == 10000));
       allow update: if isAuthenticated() && isValidId(userId) && isOwner(userId) &&
                        isValidUserSettings(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['customApiKey', 'prompts', 'profile']);
-      allow delete: if isAuthenticated() && isOwner(userId);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['customApiKey', 'prompts']);
+      allow delete: if false; // deleting would let a user reset plan and usage
     }
 
     match /projects/{projectId} {
