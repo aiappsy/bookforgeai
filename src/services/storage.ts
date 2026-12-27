@@ -33,25 +33,94 @@ export interface TrashItem {
 
 let isFirestoreQuotaExceeded = false;
 
-// --- IndexedDB High-Capacity Image Store (survives reloads, no 5MB localStorage / 1MB Firestore cap) ---
+// --- IndexedDB High-Capacity Image & Project Store (survives reloads, no 5MB localStorage / 1MB Firestore cap) ---
 const IDB_NAME = 'bookforge_image_store';
 const IDB_STORE = 'images';
+const IDB_PROJECTS_STORE = 'projects';
 
 function openImageDB(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
     try {
       if (typeof indexedDB === 'undefined') return resolve(null);
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, 2);
       req.onupgradeneeded = () => {
         const database = req.result;
         if (!database.objectStoreNames.contains(IDB_STORE)) {
           database.createObjectStore(IDB_STORE);
+        }
+        if (!database.objectStoreNames.contains(IDB_PROJECTS_STORE)) {
+          database.createObjectStore(IDB_PROJECTS_STORE);
         }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
+    }
+  });
+}
+
+async function saveProjectToIDB(project: ProjectSave): Promise<void> {
+  if (!project?.id) return;
+  const database = await openImageDB();
+  if (!database || !database.objectStoreNames.contains(IDB_PROJECTS_STORE)) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(IDB_PROJECTS_STORE, 'readwrite');
+      tx.objectStore(IDB_PROJECTS_STORE).put(project, project.id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function loadProjectFromIDB(id: string): Promise<ProjectSave | null> {
+  if (!id) return null;
+  const database = await openImageDB();
+  if (!database || !database.objectStoreNames.contains(IDB_PROJECTS_STORE)) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(IDB_PROJECTS_STORE, 'readonly');
+      const req = tx.objectStore(IDB_PROJECTS_STORE).get(id);
+      req.onsuccess = () => resolve((req.result as ProjectSave) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function listProjectsFromIDB(): Promise<any[]> {
+  const database = await openImageDB();
+  if (!database || !database.objectStoreNames.contains(IDB_PROJECTS_STORE)) return [];
+  return new Promise((resolve) => {
+    const items: any[] = [];
+    try {
+      const tx = database.transaction(IDB_PROJECTS_STORE, 'readonly');
+      const req = tx.objectStore(IDB_PROJECTS_STORE).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          const p = cursor.value as ProjectSave;
+          if (p && p.id && hasProjectContent(p)) {
+            items.push({
+              id: p.id,
+              title: p.title || p.bookDetails?.title || 'Untitled Book',
+              updatedAt: p.updatedAt || Date.now(),
+              category: p.category || 'non_fiction',
+              idea: p.idea || ''
+            });
+          }
+          cursor.continue();
+        } else {
+          resolve(items);
+        }
+      };
+      req.onerror = () => resolve(items);
+    } catch {
+      resolve(items);
     }
   });
 }
@@ -396,6 +465,20 @@ export const getProjectsList = async (): Promise<any[]> => {
     console.warn("LocalStorage read error:", e);
   }
 
+  // Merge IndexedDB projects (handles 100k+ word books that exceed 5MB localStorage quota)
+  try {
+    const idbList = await listProjectsFromIDB();
+    for (const ip of idbList) {
+      if (!ip?.id || trashIds.has(ip.id)) continue;
+      const existingIdx = localList.findIndex((x: any) => x.id === ip.id);
+      if (existingIdx < 0) {
+        localList.push(ip);
+      } else if ((ip.updatedAt || 0) > (localList[existingIdx].updatedAt || 0)) {
+        localList[existingIdx] = ip;
+      }
+    }
+  } catch {}
+
   if (isFirestoreQuotaExceeded || !auth.currentUser) {
     return [...localList].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   }
@@ -452,8 +535,11 @@ export const saveProject = async (project: ProjectSave) => {
     console.warn("IndexedDB image save warning:", idbErr);
   }
 
-  // 2. Always save lightweight metadata to LocalStorage immediately (never exceeds 5MB quota!)
+  // 2. Always save full lightweight project (all chapters!) to IndexedDB first (GB capacity — never hits 5MB localStorage limit!)
   const lightweight = buildLightweightProjectPayload(project);
+  await saveProjectToIDB(lightweight);
+
+  // 3. Also mirror to LocalStorage when space allows
   try {
     localStorage.setItem(`kdp_project_${project.id}`, JSON.stringify(lightweight));
     updateLocalStorageIndex({
@@ -464,7 +550,7 @@ export const saveProject = async (project: ProjectSave) => {
       idea: project.idea
     });
   } catch (e: any) {
-    console.warn("LocalStorage save failed:", e);
+    console.warn("LocalStorage save skipped (quota full — safely persisted in IndexedDB):", e);
   }
 
   if (isFirestoreQuotaExceeded || !auth.currentUser) return;
@@ -562,13 +648,27 @@ export const saveProject = async (project: ProjectSave) => {
 };
 
 export const loadProject = async (id: string): Promise<ProjectSave | null> => {
-  let localData: ProjectSave | null = null;
+  let lsData: ProjectSave | null = null;
   try {
     const raw = localStorage.getItem(`kdp_project_${id}`);
-    if (raw) localData = JSON.parse(raw);
+    if (raw) lsData = JSON.parse(raw);
   } catch (e) {
     console.warn("LocalStorage load error:", e);
   }
+
+  const idbData = await loadProjectFromIDB(id);
+  const pickRicher = (a: ProjectSave | null, b: ProjectSave | null): ProjectSave | null => {
+    if (!a) return b;
+    if (!b) return a;
+    const aCh = Array.isArray(a.chapters) ? a.chapters.length : 0;
+    const bCh = Array.isArray(b.chapters) ? b.chapters.length : 0;
+    // Never let an empty 0-chapter snapshot overwrite one that has real chapters
+    if (aCh > 0 && bCh === 0) return a;
+    if (bCh > 0 && aCh === 0) return b;
+    return (a.updatedAt || 0) >= (b.updatedAt || 0) ? a : b;
+  };
+
+  const localData = pickRicher(idbData, lsData);
 
   if (isFirestoreQuotaExceeded || !auth.currentUser) {
     return await hydrateProjectImages(localData);
@@ -619,11 +719,8 @@ export const loadProject = async (id: string): Promise<ProjectSave | null> => {
         chats
     };
 
-    if (localData && localData.updatedAt && localData.updatedAt > (remoteProj.updatedAt || 0)) {
-      return await hydrateProjectImages(localData);
-    }
-
-    return await hydrateProjectImages(remoteProj);
+    const best = pickRicher(localData, remoteProj);
+    return await hydrateProjectImages(best);
   } catch(e: any) {
     if (e?.code === 'resource-exhausted' || e?.message?.includes('Quota limit exceeded')) {
       isFirestoreQuotaExceeded = true;
