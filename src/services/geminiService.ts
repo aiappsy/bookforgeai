@@ -1,4 +1,5 @@
 import { GoogleGenAI, Modality, Type, FunctionDeclaration } from "@google/genai";
+import { getOpenRouterKey, getSelectedModel, chatCompletion, type ChatMessage } from "./openRouterService";
 
 export interface Attachment {
   name?: string;
@@ -105,6 +106,60 @@ function getGeminiBaseUrl() {
   return "https://generativelanguage.googleapis.com";
 }
 
+function extractOpenRouterMessagesFromGeminiRequest(request: any): { messages: ChatMessage[]; hasBinary: boolean } {
+  const messages: ChatMessage[] = [];
+  let hasBinary = false;
+
+  const sysInstr = request?.config?.systemInstruction;
+  if (typeof sysInstr === 'string' && sysInstr.trim()) {
+    messages.push({ role: 'system', content: sysInstr.trim() });
+  } else if (sysInstr?.parts && Array.isArray(sysInstr.parts)) {
+    const sysText = sysInstr.parts.map((p: any) => p?.text || '').filter(Boolean).join('\n');
+    if (sysText.trim()) messages.push({ role: 'system', content: sysText.trim() });
+  }
+
+  const contents = request?.contents;
+  if (typeof contents === 'string') {
+    messages.push({ role: 'user', content: contents });
+  } else if (Array.isArray(contents)) {
+    for (const item of contents) {
+      if (typeof item === 'string') {
+        messages.push({ role: 'user', content: item });
+      } else if (item && typeof item === 'object') {
+        if (item.inlineData) {
+          hasBinary = true;
+          continue;
+        }
+        if (Array.isArray(item.parts)) {
+          const textParts: string[] = [];
+          for (const part of item.parts) {
+            if (part?.inlineData) hasBinary = true;
+            if (typeof part?.text === 'string' && part.text) textParts.push(part.text);
+          }
+          if (textParts.length > 0) {
+            const role: 'user' | 'assistant' = item.role === 'model' || item.role === 'assistant' ? 'assistant' : 'user';
+            messages.push({ role, content: textParts.join('\n') });
+          }
+        } else if (typeof item.text === 'string' && item.text) {
+          messages.push({ role: 'user', content: item.text });
+        }
+      }
+    }
+  } else if (contents && typeof contents === 'object') {
+    if (contents.inlineData) hasBinary = true;
+    if (Array.isArray(contents.parts)) {
+      const textParts: string[] = [];
+      for (const part of contents.parts) {
+        if (part?.inlineData) hasBinary = true;
+        if (typeof part?.text === 'string' && part.text) textParts.push(part.text);
+      }
+      if (textParts.length > 0) messages.push({ role: 'user', content: textParts.join('\n') });
+    }
+  }
+
+  return { messages, hasBinary };
+}
+
 function getAI(customApiKey?: string) {
   // Always prefer the freshest key saved in localStorage so stale React/Firestore state never overrides a newly saved BYOK key
   let key: string | undefined = undefined;
@@ -120,15 +175,61 @@ function getAI(customApiKey?: string) {
     key = customApiKey;
   }
 
-  if (!key || key.trim() === '' || key === 'undefined' || key === 'null') {
-    console.error("Gemini API Key missing in BYOK mode.");
-    throw new Error("Gemini API Key Missing (BYOK Mode). Please open User Settings -> Personal API Keys to enter your Google Gemini API key.");
+  const hasValidGeminiKey = Boolean(key && key.trim() !== '' && key !== 'undefined' && key !== 'null');
+  const openRouterActive = typeof window !== 'undefined' && Boolean(getOpenRouterKey() && getSelectedModel());
+
+  if (!hasValidGeminiKey && !openRouterActive) {
+    console.error("AI API Key missing in BYOK mode.");
+    throw new Error("API Key Missing (BYOK Mode). Please open User Settings -> Personal API Keys to enter your Google Gemini or OpenRouter API key.");
   }
 
-  return new GoogleGenAI({
-    apiKey: key.trim(),
-    httpOptions: { baseUrl: getGeminiBaseUrl() }
-  });
+  const realGeminiClient = hasValidGeminiKey
+    ? new GoogleGenAI({
+        apiKey: key!.trim(),
+        httpOptions: { baseUrl: getGeminiBaseUrl() }
+      })
+    : null;
+
+  if (!openRouterActive && realGeminiClient) {
+    return realGeminiClient;
+  }
+
+  // OpenRouter-first adapter for all text/JSON calls, seamlessly delegating Image/TTS/multimodal calls to Gemini
+  return {
+    models: {
+      generateContent: async (request: any) => {
+        const modelStr = String(request?.model || '').toLowerCase();
+        const modalities: string[] = Array.isArray(request?.config?.responseModalities) ? request.config.responseModalities : [];
+        const isMediaModel =
+          modelStr.includes('nano-banana') ||
+          modelStr.includes('imagen') ||
+          modelStr.includes('tts') ||
+          modalities.some((m) => String(m).toUpperCase() === 'IMAGE' || String(m).toUpperCase() === 'AUDIO');
+
+        const { messages, hasBinary } = extractOpenRouterMessagesFromGeminiRequest(request);
+
+        if (!isMediaModel && !hasBinary && messages.length > 0 && getOpenRouterKey() && getSelectedModel()) {
+          try {
+            const wantsJson = request?.config?.responseMimeType === 'application/json';
+            const result = await chatCompletion(messages, {
+              temperature: typeof request?.config?.temperature === 'number' ? request.config.temperature : 0.7,
+              maxTokens: typeof request?.config?.maxOutputTokens === 'number' ? request.config.maxOutputTokens : 8192,
+              responseFormat: wantsJson ? 'json_object' : undefined
+            });
+            return { text: result.content };
+          } catch (orErr) {
+            console.warn('OpenRouter generation failed, falling back to Gemini if available:', orErr);
+            if (!realGeminiClient) throw orErr;
+          }
+        }
+
+        if (!realGeminiClient) {
+          throw new Error("This media/multimodal feature requires a Google Gemini API key in User Settings -> Personal API Keys.");
+        }
+        return realGeminiClient.models.generateContent(request);
+      }
+    }
+  } as unknown as GoogleGenAI;
 }
 
 export async function chatWithSupportAssistant(

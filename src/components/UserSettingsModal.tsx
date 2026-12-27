@@ -26,7 +26,15 @@ import {
 import { UserProfile } from '../services/firebase';
 import { testGeminiApiKey } from '../services/geminiService';
 import { saveUserSettings } from '../services/storage';
-import { importAllModels, testOpenRouterModel, getSelectedModel, setSelectedModel, OpenRouterModel } from '../services/openRouterService';
+import {
+  importAllModels,
+  testOpenRouterKey,
+  testOpenRouterModel,
+  getSelectedModel,
+  setSelectedModel,
+  getCachedOpenRouterModels,
+  OpenRouterModel
+} from '../services/openRouterService';
 
 interface UserSettingsModalProps {
   isOpen: boolean;
@@ -75,10 +83,13 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
   const [openRouterApiKey, setOpenRouterApiKey] = useState(
     localStorage.getItem('openrouter_api_key') || ''
   );
-  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>(() => getCachedOpenRouterModels());
   const [openRouterSearch, setOpenRouterSearch] = useState('');
+  const [openRouterFreeOnly, setOpenRouterFreeOnly] = useState(false);
   const [selectedOpenRouterModel, setSelectedOpenRouterModel] = useState<string>(getSelectedModel());
   const [importingModels, setImportingModels] = useState(false);
+  const [testingOpenRouterKey, setTestingOpenRouterKey] = useState(false);
+  const [openRouterKeyResult, setOpenRouterKeyResult] = useState<{ success: boolean; message: string } | null>(null);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [modelTestResults, setModelTestResults] = useState<Record<string, { success: boolean; message: string }>>({});
 
@@ -107,6 +118,8 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       setVoiceStudioBaseUrl(localStorage.getItem('voicestudio_base_url') || 'http://localhost:3900');
       setOpenRouterApiKey(localStorage.getItem('openrouter_api_key') || '');
       setSelectedOpenRouterModel(getSelectedModel());
+      const cached = getCachedOpenRouterModels();
+      if (cached.length > 0) setOpenRouterModels(cached);
       setUserOpenAIKey(
         localStorage.getItem('user_custom_openai_key') || localStorage.getItem('openai_api_key') || ''
       );
@@ -197,6 +210,83 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
     setTestResult(result);
     setTestingGemini(false);
   };
+
+  const handleTestOpenRouterKey = async () => {
+    const trimmed = openRouterApiKey.trim();
+    if (!trimmed) {
+      setOpenRouterKeyResult({ success: false, message: 'Please enter an OpenRouter API Key first.' });
+      return;
+    }
+    localStorage.setItem('openrouter_api_key', trimmed);
+    setTestingOpenRouterKey(true);
+    setOpenRouterKeyResult(null);
+    const res = await testOpenRouterKey(trimmed);
+    setOpenRouterKeyResult({
+      success: res.success,
+      message: res.latencyMs ? `${res.message} (${res.latencyMs}ms)` : res.message
+    });
+    setTestingOpenRouterKey(false);
+  };
+
+  const handleImportOpenRouterModels = async () => {
+    const trimmed = openRouterApiKey.trim();
+    if (!trimmed) {
+      setOpenRouterKeyResult({ success: false, message: 'Paste your OpenRouter API Key first, then click Import All Models.' });
+      return;
+    }
+    localStorage.setItem('openrouter_api_key', trimmed);
+    setImportingModels(true);
+    setOpenRouterKeyResult(null);
+    try {
+      const models = await importAllModels(trimmed);
+      setOpenRouterModels(models);
+      setOpenRouterKeyResult({
+        success: true,
+        message: `Imported ${models.length} OpenRouter AI models! Search below and click "Use Model" to activate any model.`
+      });
+    } catch (e: any) {
+      setOpenRouterKeyResult({
+        success: false,
+        message: e?.message || 'Failed to import OpenRouter models.'
+      });
+    } finally {
+      setImportingModels(false);
+    }
+  };
+
+  const handleTestSingleOpenRouterModel = async (modelId: string) => {
+    const trimmed = openRouterApiKey.trim();
+    if (!trimmed) return;
+    localStorage.setItem('openrouter_api_key', trimmed);
+    setTestingModelId(modelId);
+    const res = await testOpenRouterModel(trimmed, modelId);
+    setModelTestResults((prev) => ({
+      ...prev,
+      [modelId]: {
+        success: res.success,
+        message: res.latencyMs ? `${res.message} (${res.latencyMs}ms)` : res.message
+      }
+    }));
+    setTestingModelId(null);
+  };
+
+  const handleSelectOpenRouterModel = (modelId: string) => {
+    const trimmed = openRouterApiKey.trim();
+    if (trimmed) localStorage.setItem('openrouter_api_key', trimmed);
+    setSelectedModel(modelId);
+    setSelectedOpenRouterModel(modelId);
+  };
+
+  const filteredOpenRouterModels = openRouterModels.filter((m) => {
+    if (openRouterFreeOnly) {
+      const pPrompt = Number(m.pricing?.prompt ?? 1);
+      const pComp = Number(m.pricing?.completion ?? 1);
+      if (pPrompt > 0 || pComp > 0) return false;
+    }
+    const q = openRouterSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (m.id || '').toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q);
+  });
 
   const isGeminiConfigured = Boolean(userGeminiKey.trim());
   const isVoiceStudioConfigured = Boolean(voiceStudioApiKey.trim());
@@ -466,7 +556,242 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Step 2: VoiceStudio (optional) */}
+              {/* Step 2: OpenRouter (BYOK — Import All 300+ AI Models) */}
+              <div className="bg-gradient-to-br from-indigo-50/70 via-white to-purple-50/50 p-5 rounded-2xl border border-indigo-200 space-y-4">
+                <div className="flex items-start justify-between gap-4 flex-wrap">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[11px] font-black flex items-center justify-center">
+                        2
+                      </span>
+                      <h4 className="text-sm font-extrabold text-zinc-900">
+                        OpenRouter API Key &amp; All AI Models <span className="text-indigo-600 font-bold">(Claude, GPT, DeepSeek, Llama, Qwen, Gemini...)</span>
+                      </h4>
+                    </div>
+                    <p className="text-xs text-zinc-600 mt-1 pl-7">
+                      Connect your personal OpenRouter key to import the entire live catalog (300+ models) and use any model for outlining, chapter drafting, editing, and chat.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <a
+                      href="https://openrouter.ai/keys"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-lg text-[11px] border border-indigo-200 transition-colors"
+                    >
+                      <span>Get Key</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <span
+                      className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full uppercase border shrink-0 ${
+                        isOpenRouterConfigured && selectedOpenRouterModel
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : isOpenRouterConfigured
+                          ? 'bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-zinc-100 text-zinc-600 border-zinc-200'
+                      }`}
+                    >
+                      {isOpenRouterConfigured && selectedOpenRouterModel
+                        ? '✓ Active Engine'
+                        : isOpenRouterConfigured
+                        ? 'Key Set — Pick Model'
+                        : 'Optional'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Active Text Engine Status Pill */}
+                <div className="flex items-center justify-between gap-3 flex-wrap bg-white border border-indigo-100 rounded-xl px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${isOpenRouterConfigured && selectedOpenRouterModel ? 'bg-emerald-500' : 'bg-blue-500'}`} />
+                    <span className="text-zinc-500 font-medium">Active Text Model:</span>
+                    <strong className="font-mono text-zinc-900 truncate">
+                      {isOpenRouterConfigured && selectedOpenRouterModel
+                        ? `OpenRouter · ${selectedOpenRouterModel}`
+                        : `Google Gemini · ${preferredGeminiModel}`}
+                    </strong>
+                  </div>
+                  {selectedOpenRouterModel && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectOpenRouterModel('')}
+                      className="text-[11px] font-bold text-zinc-600 hover:text-zinc-900 underline cursor-pointer shrink-0"
+                    >
+                      Switch back to Gemini
+                    </button>
+                  )}
+                </div>
+
+                {/* OpenRouter API Key Input + Test + Import All Models */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-zinc-700">
+                    Paste OpenRouter API Key:
+                  </label>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showOpenRouterKey ? 'text' : 'password'}
+                        value={openRouterApiKey}
+                        onChange={(e) => setOpenRouterApiKey(e.target.value)}
+                        placeholder="sk-or-v1-..."
+                        className="w-full px-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 pr-10"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
+                        className="absolute right-3 top-2.5 text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                      >
+                        {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleTestOpenRouterKey}
+                      disabled={testingOpenRouterKey || !openRouterApiKey.trim()}
+                      className="px-3.5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-40 cursor-pointer"
+                    >
+                      {testingOpenRouterKey ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                      ) : (
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      )}
+                      <span>Test Key</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleImportOpenRouterModels}
+                      disabled={importingModels || !openRouterApiKey.trim()}
+                      className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold rounded-xl text-xs transition-all flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-40 cursor-pointer shadow-xs"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${importingModels ? 'animate-spin' : ''}`} />
+                      <span>{importingModels ? 'Importing...' : openRouterModels.length > 0 ? `Refresh All (${openRouterModels.length})` : 'Import All Models'}</span>
+                    </button>
+                  </div>
+
+                  {openRouterKeyResult && (
+                    <div
+                      className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                        openRouterKeyResult.success
+                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border border-red-200 text-red-700'
+                      }`}
+                    >
+                      {openRouterKeyResult.success ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+                      )}
+                      <span>{openRouterKeyResult.message}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Imported OpenRouter Models Catalog Browser */}
+                {openRouterModels.length > 0 && (
+                  <div className="space-y-2.5 pt-2 border-t border-indigo-100">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        value={openRouterSearch}
+                        onChange={(e) => setOpenRouterSearch(e.target.value)}
+                        placeholder={`Search ${openRouterModels.length} imported models (e.g. claude, gpt-4o, deepseek, llama, qwen, gemini)...`}
+                        className="flex-1 px-3.5 py-2 bg-white border border-zinc-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-bold text-zinc-700 cursor-pointer select-none shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={openRouterFreeOnly}
+                          onChange={(e) => setOpenRouterFreeOnly(e.target.checked)}
+                          className="rounded border-zinc-300 text-indigo-600"
+                        />
+                        <span>Free only</span>
+                      </label>
+                      <span className="text-[11px] font-bold text-zinc-500 shrink-0 text-right">
+                        Showing {filteredOpenRouterModels.length} / {openRouterModels.length}
+                      </span>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
+                      {filteredOpenRouterModels.slice(0, 120).map((m) => {
+                        const isSelected = selectedOpenRouterModel === m.id;
+                        const isTesting = testingModelId === m.id;
+                        const testRes = modelTestResults[m.id];
+                        const pPrompt = Number(m.pricing?.prompt ?? 0);
+                        const isFree = pPrompt === 0 && Number(m.pricing?.completion ?? 0) === 0;
+                        const ctxLabel = m.context_length
+                          ? m.context_length >= 1000000
+                            ? `${(m.context_length / 1000000).toFixed(1)}M ctx`
+                            : `${Math.round(m.context_length / 1000)}K ctx`
+                          : '';
+                        return (
+                          <div
+                            key={m.id}
+                            className={`p-2.5 rounded-xl border flex flex-col gap-1.5 transition-all ${
+                              isSelected
+                                ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-300'
+                                : 'bg-white border-zinc-200 hover:border-indigo-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-xs font-bold text-zinc-900 truncate">{m.name || m.id}</span>
+                                  {isFree && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-extrabold uppercase">
+                                      FREE
+                                    </span>
+                                  )}
+                                  {ctxLabel && (
+                                    <span className="text-[10px] text-zinc-400 font-medium">{ctxLabel}</span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] font-mono text-zinc-500 truncate">{m.id}</div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleTestSingleOpenRouterModel(m.id)}
+                                  disabled={isTesting}
+                                  className="px-2.5 py-1 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  {isTesting ? 'Testing...' : 'Test'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectOpenRouterModel(m.id)}
+                                  className={`px-3 py-1 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer flex items-center gap-1 ${
+                                    isSelected
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                                  }`}
+                                >
+                                  {isSelected ? <><Check className="w-3 h-3" /> Active</> : 'Use Model'}
+                                </button>
+                              </div>
+                            </div>
+                            {testRes && (
+                              <div className={`text-[10px] font-semibold px-2 py-1 rounded-lg ${testRes.success ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>
+                                {testRes.message}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {filteredOpenRouterModels.length > 120 && (
+                        <p className="text-center text-[11px] text-zinc-400 py-1.5">
+                          Showing first 120 matches — type in the search box above to narrow down all {filteredOpenRouterModels.length} models.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Step 3: VoiceStudio (optional) */}
               <div className="bg-zinc-50 p-5 rounded-2xl border border-zinc-200 space-y-3">
                 <h4 className="text-sm font-extrabold text-zinc-900">
                   VoiceStudio <span className="text-zinc-400 font-normal">(Optional for Audiobooks)</span>

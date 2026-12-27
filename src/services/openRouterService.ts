@@ -58,12 +58,46 @@ export function setSelectedModel(modelId: string): void {
   }
 }
 
+const OPENROUTER_MODELS_CACHE_KEY = 'openrouter_models_cache_v1';
+
+export function getCachedOpenRouterModels(): OpenRouterModel[] {
+  try {
+    const raw = localStorage.getItem(OPENROUTER_MODELS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedOpenRouterModels(models: OpenRouterModel[]): void {
+  try {
+    const compact = models.map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      context_length: m.context_length || 0,
+      pricing: {
+        prompt: Number(m.pricing?.prompt ?? 0),
+        completion: Number(m.pricing?.completion ?? 0)
+      }
+    }));
+    localStorage.setItem(OPENROUTER_MODELS_CACHE_KEY, JSON.stringify(compact));
+  } catch (e) {
+    console.warn('Could not cache OpenRouter models in localStorage:', e);
+  }
+}
+
 function authHeaders(apiKey?: string): Record<string, string> {
   const key = (apiKey ?? '').trim() || getOpenRouterKey();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'Accept': 'application/json'
+    'Accept': 'application/json',
+    'X-Title': 'manus BookForgeAI'
   };
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    headers['HTTP-Referer'] = window.location.origin;
+  }
   if (key) {
     headers['Authorization'] = `Bearer ${key}`;
   }
@@ -90,8 +124,10 @@ export async function importAllModels(apiKey?: string): Promise<OpenRouterModel[
     }
     const data = await res.json();
     const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
-    // Sort by id for stable display.
-    return list.sort((a: OpenRouterModel, b: OpenRouterModel) => (a.id || '').localeCompare(b.id || ''));
+    // Sort by id for stable display and cache locally.
+    const sorted = list.sort((a: OpenRouterModel, b: OpenRouterModel) => (a.id || '').localeCompare(b.id || ''));
+    saveCachedOpenRouterModels(sorted);
+    return sorted;
   } catch (e) {
     console.warn('OpenRouter import models error:', e);
     throw e;
@@ -209,7 +245,7 @@ export async function chatCompletion(
     model,
     messages,
     temperature: options.temperature ?? 0.7,
-    max_tokens: options.maxTokens ?? 2048
+    max_tokens: options.maxTokens ?? 8192
   };
   if (options.responseFormat) {
     payload.response_format = { type: options.responseFormat };
