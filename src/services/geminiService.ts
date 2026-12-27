@@ -232,26 +232,141 @@ function getAI(customApiKey?: string) {
   } as unknown as GoogleGenAI;
 }
 
+export interface AssistantManuscriptContext {
+  bookTitle?: string;
+  language?: string;
+  outline?: string;
+  activeChapterId?: string;
+  chapters?: Array<{ id: string; title: string; content: string }>;
+}
+
+export interface AssistantModelOverride {
+  provider: 'auto' | 'openrouter' | 'gemini';
+  modelId?: string;
+}
+
+export interface AssistantChatResult {
+  replyText: string;
+  chapterUpdates: Record<string, string>;
+  updatedChapterTitles: string[];
+  modelUsed: string;
+}
+
+/**
+ * Parses chapter numbers referenced in a user's prompt (e.g. "kap 3", "kapittel 5-7", "chapter 12", "scene 2").
+ */
+function extractReferencedChapterIndices(text: string, totalChapters: number): number[] {
+  const indices = new Set<number>();
+  if (!text || totalChapters <= 0) return [];
+
+  // Match ranges like "kap 3-6", "kapittel 2 til 5", "chapters 4–7"
+  const rangeRegex = /(?:kapittel|kapitlene|kap\.?|chapters?|ch\.?|scene)\s*(\d{1,3})\s*(?:-|–|—|til|to)\s*(\d{1,3})/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rangeRegex.exec(text)) !== null) {
+    const start = Math.max(1, parseInt(m[1], 10));
+    const end = Math.min(totalChapters, parseInt(m[2], 10));
+    for (let i = start; i <= end; i++) indices.add(i - 1);
+  }
+
+  // Match individual numbers like "kap 3", "kapittel 12", "chapter 5"
+  const singleRegex = /(?:kapittel|kapitlene|kap\.?|chapters?|ch\.?|scene)\s*(\d{1,3})/gi;
+  while ((m = singleRegex.exec(text)) !== null) {
+    const num = parseInt(m[1], 10);
+    if (num >= 1 && num <= totalChapters) indices.add(num - 1);
+  }
+
+  return Array.from(indices).sort((a, b) => a - b);
+}
+
 export async function chatWithSupportAssistant(
   messages: Array<{ role: string; text: string }>,
   userContext?: { email?: string; plan?: string; bookCount?: number },
-  apiKey?: string
-): Promise<string> {
-  const ai = getAI(apiKey);
-  const systemInstruction = `You are the Expert AI Assistant for 'manus' (byaiappsy), a premier AI publishing and manuscript studio running in BYOK (Bring Your Own Key) mode.
-Your job is to provide friendly, clear, expert help to authors and publishers using this application.
+  apiKey?: string,
+  manuscriptContext?: AssistantManuscriptContext,
+  modelOverride?: AssistantModelOverride
+): Promise<AssistantChatResult> {
+  const chapters = manuscriptContext?.chapters || [];
+  const latestUserText = [...(messages || [])].reverse().find((m) => m.role === 'user')?.text || '';
+  const referencedIndices = extractReferencedChapterIndices(latestUserText, chapters.length);
 
-KEY APP FEATURES YOU ARE AN EXPERT IN:
-1. Manuscript Generator & Outline Studio: Outlines books by chapter with custom word counts, audience, tone, language, and continuity memory.
-2. 300 DPI KDP Print Cover & Spine Studio: Generates high-resolution front/back covers and calculated print spine widths for Amazon KDP.
-3. Audiobook Synthesis Studio: Converts manuscripts into spoken audiobooks using Gemini TTS voices or ElevenLabs integration (BYOK).
-4. Anti-AI Humanizer Studio: Analyzes AI detection scores and rewrites text with natural human cadence.
-5. Amazon KDP Niche & Keyword Research: Analyzes market angles, keywords, and royalty estimates.
-6. BYOK Personal API Keys: Users enter their own Google Gemini (and optional ElevenLabs) API key under User Settings -> Personal API Keys. Keys are stored locally in the browser.
-7. Cloud Storage: Powered by Google Firebase Auth and Cloud Firestore so each author's books stay private and synced across devices.
+  // Build live manuscript context so the AI Editor can READ and EDIT the actual open book directly
+  let manuscriptBlock = '';
+  if (chapters.length > 0 || manuscriptContext?.outline) {
+    const dirLines = chapters.map((ch, idx) => {
+      const wc = (ch.content || '').trim().split(/\s+/).filter(Boolean).length;
+      const isActive = ch.id === manuscriptContext?.activeChapterId ? ' [ACTIVE]' : '';
+      return `- Chapter ${idx + 1} (id="${ch.id}"): "${ch.title}" (${wc} words)${isActive}`;
+    });
 
-Maintain a polite, encouraging, professional, and helpful tone. Format answers with clear Markdown.
-Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, Books Count: ${userContext?.bookCount || 0}.`;
+    manuscriptBlock += `\n\n=== CURRENTLY OPEN MANUSCRIPT (YOU HAVE DIRECT READ & EDIT ACCESS) ===\n`;
+    manuscriptBlock += `Book Title: "${manuscriptContext?.bookTitle || 'Untitled'}"\n`;
+    manuscriptBlock += `Language: ${manuscriptContext?.language || 'Norwegian (Bokmål)'}\n`;
+    manuscriptBlock += `Chapter Directory (${chapters.length} chapters):\n${dirLines.join('\n')}\n`;
+
+    if (manuscriptContext?.outline) {
+      manuscriptBlock += `\nBook Outline (excerpt):\n${manuscriptContext.outline.slice(0, 6000)}\n`;
+    }
+
+    // Inject full verbatim text of referenced chapters (or full manuscript up to 130K chars for full-book reviews!)
+    const MAX_MANUSCRIPT_CHARS = 130000;
+    let usedChars = 0;
+
+    if (referencedIndices.length > 0) {
+      manuscriptBlock += `\n--- FULL TEXT OF REFERENCED CHAPTER(S) ---\n`;
+      for (const idx of referencedIndices) {
+        const ch = chapters[idx];
+        if (!ch?.content) continue;
+        const safeText = ch.content.replace(/data:image\/[^)]+/g, 'data:image/...');
+        if (usedChars + safeText.length > MAX_MANUSCRIPT_CHARS) break;
+        manuscriptBlock += `\n### CHAPTER ${idx + 1} (id="${ch.id}") — ${ch.title}\n${safeText}\n`;
+        usedChars += safeText.length;
+      }
+    } else if (chapters.length > 0) {
+      // Include active chapter first, then as much of the full manuscript as fits in 130K chars
+      manuscriptBlock += `\n--- MANUSCRIPT CHAPTER CONTENT ---\n`;
+      const ordered = [...chapters.map((c, idx) => ({ c, idx }))];
+      for (const { c, idx } of ordered) {
+        if (!c.content) continue;
+        const safeText = c.content.replace(/data:image\/[^)]+/g, 'data:image/...');
+        const remaining = MAX_MANUSCRIPT_CHARS - usedChars;
+        if (remaining <= 400) break;
+        const snippet = safeText.length <= remaining ? safeText : safeText.slice(0, remaining) + '\n[...truncated for length...]';
+        manuscriptBlock += `\n### CHAPTER ${idx + 1} (id="${c.id}") — ${c.title}\n${snippet}\n`;
+        usedChars += snippet.length;
+      }
+    }
+  }
+
+  const systemInstruction = `You are the Senior Book Editor, Publishing Strategist, and Expert AI Agent inside 'manus' (BookForgeAI).
+You have DIRECT READ AND WRITE ACCESS to the author's currently open manuscript (provided below).
+NEVER tell the user to "paste the manuscript" if the manuscript chapters are provided below — READ them directly and respond with specific, concrete evidence, exact quotes, and chapter numbers!
+
+DIRECT CHAPTER EDITING CAPABILITY (CRITICAL):
+Whenever the author asks you to EDIT, FIX, REWRITE, IMPROVE, or CHANGE one or more chapters (e.g. "endre kapittel 4...", "forbedre dialogen i kap 2", "rett logikkfeilen i kapittel 9"), you MUST actually apply the changes directly using one of these exact block formats at the end of your reply:
+
+1. For targeted/surgical improvements (PREFERRED — preserves surrounding prose & illustrations):
+<<<PATCH_CHAPTER:chapterId>>>
+<<<FIND>>>
+exact verbatim text copied from that chapter
+<<<REPLACE>>>
+your improved replacement text
+<<<END_PATCH>>>
+
+(You may include multiple <<<PATCH_CHAPTER:...>>> blocks across one or more chapters!)
+
+2. For a complete rewrite of a chapter (only when the user asks to rewrite the whole chapter; MUST preserve any existing ![...](asset:...) illustration tags):
+<<<REPLACE_CHAPTER:chapterId>>>
+complete revised chapter markdown text
+<<<END_REPLACE_CHAPTER>>>
+
+RULES:
+- Match the author's language (Norwegian Bokmål/Nynorsk or English).
+- Always use the exact chapter \`id="..."\` from the Chapter Directory above.
+- Never alter or delete \`![...](asset:...)\` illustration tags.
+- Before or after the edit blocks, briefly summarize what you analyzed and exactly what you changed in each chapter.
+- If the author is asking for an editorial review / critique / lektoratmelding without asking to modify text yet, deliver a thorough, concrete, evidence-based review citing exact chapters and quotes from the manuscript below.
+
+Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, Total Books: ${userContext?.bookCount || 0}.${manuscriptBlock}`;
 
   const formattedContents = (messages || []).map((m) => ({
     role: m.role === 'user' ? 'user' : 'model',
@@ -259,27 +374,120 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, 
   }));
 
   if (formattedContents.length === 0) {
-    formattedContents.push({ role: 'user', parts: [{ text: 'Hello, how can you help me with manus?' }] });
+    formattedContents.push({ role: 'user', parts: [{ text: 'Hello, how can you help me with my manuscript?' }] });
   }
 
-  const runWithModel = async (model: string) => {
-    const response = await ai.models.generateContent({
-      model,
-      contents: formattedContents,
-      config: {
-        systemInstruction,
-        temperature: 0.7
-      }
+  let rawReply = '';
+  let modelUsed = '';
+
+  const overrideProvider = modelOverride?.provider || 'auto';
+  const overrideModelId = (modelOverride?.modelId || '').trim();
+
+  if (overrideProvider === 'openrouter' && overrideModelId && getOpenRouterKey()) {
+    const orMessages: ChatMessage[] = [
+      { role: 'system', content: systemInstruction },
+      ...(messages || []).map((m) => ({
+        role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: m.text
+      }))
+    ];
+    const res = await chatCompletion(orMessages, {
+      model: overrideModelId,
+      temperature: 0.7,
+      maxTokens: 16384
     });
-    return response.text || "I'm here to help you publish your book with manus! What would you like assistance with?";
-  };
-
-  try {
-    return await withRetry(() => runWithModel(getPrimaryTextModel()), true);
-  } catch (e) {
-    console.warn(`Support chat primary model (${getPrimaryTextModel()}) failed, falling back to ${getFallbackTextModel()}:`, e);
-    return await withRetry(() => runWithModel(getFallbackTextModel()), true);
+    rawReply = res.content;
+    modelUsed = `OpenRouter · ${res.model || overrideModelId}`;
+  } else if (overrideProvider === 'gemini' && overrideModelId) {
+    // Explicit Gemini model override: bypass OpenRouter adapter and call real Gemini SDK
+    const lsKey = typeof window !== 'undefined'
+      ? (localStorage.getItem('user_custom_gemini_key') || localStorage.getItem('gemini_api_key') || '')
+      : '';
+    const geminiKey = (lsKey || apiKey || '').trim();
+    if (!geminiKey) {
+      throw new Error('Google Gemini API Key missing. Enter it in User Settings -> Personal API Keys, or select an OpenRouter model.');
+    }
+    const directGemini = new GoogleGenAI({
+      apiKey: geminiKey,
+      httpOptions: { baseUrl: getGeminiBaseUrl() }
+    });
+    const response = await withRetry(() => directGemini.models.generateContent({
+      model: overrideModelId,
+      contents: formattedContents,
+      config: { systemInstruction, temperature: 0.7 }
+    }), true);
+    rawReply = response.text || '';
+    modelUsed = `Gemini · ${overrideModelId}`;
+  } else {
+    // Auto mode: uses active OpenRouter model if configured, otherwise active Gemini model
+    const ai = getAI(apiKey);
+    const activeOr = typeof window !== 'undefined' && getOpenRouterKey() && getSelectedModel() ? getSelectedModel() : '';
+    const runWithModel = async (model: string) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: formattedContents,
+        config: { systemInstruction, temperature: 0.7 }
+      });
+      return response.text || '';
+    };
+    try {
+      rawReply = await withRetry(() => runWithModel(getPrimaryTextModel()), true);
+      modelUsed = activeOr ? `OpenRouter · ${activeOr}` : `Gemini · ${getPrimaryTextModel()}`;
+    } catch (e) {
+      console.warn(`Assistant primary model failed, falling back:`, e);
+      rawReply = await withRetry(() => runWithModel(getFallbackTextModel()), true);
+      modelUsed = activeOr ? `OpenRouter · ${activeOr}` : `Gemini · ${getFallbackTextModel()}`;
+    }
   }
+
+  // Parse and apply any <<<PATCH_CHAPTER:...>>> or <<<REPLACE_CHAPTER:...>>> edit blocks
+  const workingContents: Record<string, string> = {};
+  const titleById: Record<string, string> = {};
+  chapters.forEach((c) => {
+    workingContents[c.id] = c.content;
+    titleById[c.id] = c.title;
+  });
+
+  const chapterUpdates: Record<string, string> = {};
+  const updatedTitlesSet = new Set<string>();
+
+  let visibleReply = rawReply || "Jeg er klar til å hjelpe deg med manuset ditt!";
+
+  // 1. Apply surgical PATCH_CHAPTER blocks
+  const patchRegex = /<<<PATCH_CHAPTER:([^>]+)>>>\s*<<<FIND>>>\r?\n?([\s\S]*?)\r?\n?<<<REPLACE>>>\r?\n?([\s\S]*?)\r?\n?<<<END_PATCH>>>/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = patchRegex.exec(rawReply)) !== null) {
+    const chId = pm[1].trim();
+    const findStr = pm[2];
+    const replaceStr = pm[3];
+    if (workingContents[chId] !== undefined && findStr && workingContents[chId].includes(findStr)) {
+      workingContents[chId] = workingContents[chId].replace(findStr, replaceStr);
+      chapterUpdates[chId] = workingContents[chId];
+      updatedTitlesSet.add(titleById[chId] || chId);
+    }
+  }
+  visibleReply = visibleReply.replace(patchRegex, '').trim();
+
+  // 2. Apply full REPLACE_CHAPTER blocks
+  const replaceRegex = /<<<REPLACE_CHAPTER:([^>]+)>>>\r?\n?([\s\S]*?)\r?\n?<<<END_REPLACE_CHAPTER>>>/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = replaceRegex.exec(rawReply)) !== null) {
+    const chId = rm[1].trim();
+    const newFullContent = rm[2].trim();
+    if (workingContents[chId] !== undefined && newFullContent.length > 40) {
+      workingContents[chId] = newFullContent;
+      chapterUpdates[chId] = newFullContent;
+      updatedTitlesSet.add(titleById[chId] || chId);
+    }
+  }
+  visibleReply = visibleReply.replace(replaceRegex, '').trim();
+
+  return {
+    replyText: visibleReply || 'Endringene er utført direkte i manuset!',
+    chapterUpdates,
+    updatedChapterTitles: Array.from(updatedTitlesSet),
+    modelUsed
+  };
 }
 
 export async function testGeminiApiKey(apiKey: string): Promise<{ success: boolean; message: string }> {

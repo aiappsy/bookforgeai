@@ -208,6 +208,7 @@ export interface ChatMessage {
 }
 
 export interface ChatCompletionOptions {
+  model?: string;
   temperature?: number;
   maxTokens?: number;
   responseFormat?: 'text' | 'json_object';
@@ -236,7 +237,7 @@ export async function chatCompletion(
   if (!key) {
     throw new Error('OpenRouter API key is not configured. Add it in Settings → AI Models.');
   }
-  const model = getSelectedModel();
+  const model = (options.model || '').trim() || getSelectedModel();
   if (!model) {
     throw new Error('No OpenRouter model selected. Import models and deploy one in Settings → AI Models.');
   }

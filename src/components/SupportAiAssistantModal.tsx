@@ -1,32 +1,38 @@
-import { apiFetch } from '../services/apiFetch';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  MessageSquare,
   X,
   Send,
-  Sparkles,
   Bot,
   User,
   BookOpen,
-  Headphones,
-  FileCheck,
-  Palette,
-  CreditCard,
-  HelpCircle,
   RefreshCw,
-  Zap,
   ChevronRight,
-  ShieldCheck
+  ShieldCheck,
+  Cpu,
+  CheckCircle2,
+  Sparkles,
+  Trash2
 } from 'lucide-react';
 import Markdown from 'react-markdown';
 import { UserProfile } from '../services/firebase';
-import { chatWithSupportAssistant } from '../services/geminiService';
+import {
+  chatWithSupportAssistant,
+  AssistantModelOverride
+} from '../services/geminiService';
+import {
+  getCachedOpenRouterModels,
+  getOpenRouterKey,
+  getSelectedModel,
+  OpenRouterModel
+} from '../services/openRouterService';
 
 interface Message {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  modelUsed?: string;
+  updatedChapterTitles?: string[];
 }
 
 interface SupportAiAssistantModalProps {
@@ -34,41 +40,149 @@ interface SupportAiAssistantModalProps {
   onClose: () => void;
   userProfile: UserProfile | null;
   bookCount?: number;
+  bookTitle?: string;
+  language?: string;
+  outline?: string;
+  chapters?: Array<{ id: string; title: string; content: string }>;
+  activeChapterId?: string;
+  customApiKey?: string;
+  onApplyChapterEdits?: (updates: Record<string, string>, label: string) => void;
+}
+
+const ASSISTANT_MODEL_STORAGE_KEY = 'manus_assistant_model_override';
+
+const GEMINI_MODELS = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Fast & High Quota)' },
+  { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview (Deep Literary Reasoning)' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Balanced)' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Flagship)' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (Ultra-Fast)' }
+];
+
+function parseModelOverride(value: string): AssistantModelOverride {
+  if (!value || value === 'auto') {
+    return { provider: 'auto' };
+  }
+  if (value.startsWith('openrouter:')) {
+    return { provider: 'openrouter', modelId: value.slice('openrouter:'.length) };
+  }
+  if (value.startsWith('gemini:')) {
+    return { provider: 'gemini', modelId: value.slice('gemini:'.length) };
+  }
+  return { provider: 'auto' };
 }
 
 export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = ({
   isOpen,
   onClose,
   userProfile,
-  bookCount = 0
+  bookCount = 0,
+  bookTitle,
+  language,
+  outline,
+  chapters = [],
+  activeChapterId,
+  customApiKey,
+  onApplyChapterEdits
 }) => {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: `👋 **Hello! I'm your manus Publishing Expert & Support AI.**\n\nI'm fully trained on all features of this publishing suite. How can I help you today?`,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const [selectedModelValue, setSelectedModelValue] = useState<string>(() => {
+    try {
+      return localStorage.getItem(ASSISTANT_MODEL_STORAGE_KEY) || 'auto';
+    } catch {
+      return 'auto';
     }
-  ]);
+  });
+  const [openRouterKeyActive, setOpenRouterKeyActive] = useState<boolean>(false);
+  const [openRouterActiveModel, setOpenRouterActiveModel] = useState<string>('');
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
+
+  const hasOpenBook = chapters.length > 0 || !!(outline && outline.trim().length > 0);
+  const totalWords = useMemo(
+    () =>
+      chapters.reduce((sum, ch) => {
+        const w = (ch.content || '').trim().split(/\s+/).filter(Boolean).length;
+        return sum + w;
+      }, 0),
+    [chapters]
+  );
+
+  const buildWelcomeMessage = (): Message => ({
+    id: 'welcome',
+    role: 'assistant',
+    text: hasOpenBook
+      ? `👋 **Hei! Jeg er din AI-redaktør og manus-ekspert.**\n\nJeg har direkte tilgang til boken **«${bookTitle || 'Aktivt manus'}»** (${chapters.length} kapitler, ~${totalWords.toLocaleString()} ord).\n\n- **Lektoratmelding / analyse**: Be meg vurdere hele manuset eller spesifikke kapitler — du trenger **ikke** lime inn teksten.\n- **Direkte redigering**: Si f.eks. *«Stram opp kapittel 3 og gjør dialogen mer naturlig»* eller *«Fiks kontinuiteten i kap 5 og 7»*, så oppdaterer jeg kapitlene direkte i manuset (med full Angre-støtte).`
+      : `👋 **Hei! Jeg er din manus AI-redaktør og publiseringsassistent.**\n\nÅpne en bok så kan jeg lese og redigere kapitlene dine direkte, eller spør meg om funksjoner, KDP-publisering og arbeidsflyt.`,
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  });
+
+  const [messages, setMessages] = useState<Message[]>([buildWelcomeMessage()]);
   const [inputText, setInputText] = useState('');
   const [loading, setLoading] = useState(false);
   const chatBottomRef = useRef<HTMLDivElement>(null);
+
+  // Sync OpenRouter key + imported models whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    const key = getOpenRouterKey();
+    setOpenRouterKeyActive(!!key);
+    setOpenRouterActiveModel(getSelectedModel());
+    setOpenRouterModels(getCachedOpenRouterModels());
+  }, [isOpen]);
+
+  // Keep welcome message fresh when no user messages have been sent yet and book changes
+  useEffect(() => {
+    if (messages.length === 1 && messages[0].id === 'welcome') {
+      setMessages([buildWelcomeMessage()]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookTitle, chapters.length]);
 
   useEffect(() => {
     if (isOpen) {
       chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [isOpen, messages]);
+  }, [isOpen, messages, loading]);
 
   if (!isOpen) return null;
 
-  const quickPrompts = [
-    "How do I create a 300 DPI print cover and spine?",
-    "How do I convert my manuscript into an Audiobook?",
-    "How does the Anti-AI Humanizer Studio work?",
-    "How do I manage PayPal SaaS subscriptions & Admin settings?",
-    "How do I export my book for Amazon KDP publishing?"
-  ];
+  const handleModelChange = (val: string) => {
+    setSelectedModelValue(val);
+    try {
+      localStorage.setItem(ASSISTANT_MODEL_STORAGE_KEY, val);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  // Determine human-readable active model label
+  const activeModelDisplay = (() => {
+    if (selectedModelValue.startsWith('openrouter:')) {
+      return `OpenRouter · ${selectedModelValue.slice('openrouter:'.length)}`;
+    }
+    if (selectedModelValue.startsWith('gemini:')) {
+      return selectedModelValue.slice('gemini:'.length);
+    }
+    if (openRouterKeyActive && openRouterActiveModel) {
+      return `Auto (OpenRouter: ${openRouterActiveModel})`;
+    }
+    const prefGemini = localStorage.getItem('preferred_gemini_model') || 'gemini-3.5-flash-lite';
+    return `Auto (${prefGemini})`;
+  })();
+
+  const quickPrompts = hasOpenBook
+    ? [
+        'Gi en grundig lektoratmelding på manuset med konkrete kapittelreferanser',
+        'Sjekk kontinuitet, logikk og karakterstemmer på tvers av kapitlene',
+        'Stram opp åpningen og dialogen i kapittel 1 direkte i manuset',
+        'Hvilke kapitler har svakest spenningskurve og hvordan bør de forbedres?'
+      ]
+    : [
+        'Hvordan lager jeg 300 DPI omslag og bokrygg for KDP?',
+        'Hvordan fungerer Anti-AI Humanizer Studio?',
+        'Hvordan eksporterer jeg til PDF, EPUB og Flipbook?',
+        'Hvordan velger og bruker jeg OpenRouter-modeller?'
+      ];
 
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend || inputText).trim();
@@ -86,25 +200,52 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
     setLoading(true);
 
     try {
-      const historyForApi = [...messages, userMsg].map((m) => ({
-        role: m.role,
-        text: m.text
-      }));
+      const historyForApi = [...messages, userMsg]
+        .filter((m) => m.id !== 'welcome')
+        .map((m) => ({
+          role: m.role,
+          text: m.text
+        }));
 
-      const replyText = await chatWithSupportAssistant(
+      const override = parseModelOverride(selectedModelValue);
+
+      const result = await chatWithSupportAssistant(
         historyForApi,
         {
           email: userProfile?.email || 'Guest User',
           plan: 'BYOK',
           bookCount
-        }
+        },
+        customApiKey,
+        {
+          bookTitle,
+          language,
+          outline,
+          activeChapterId,
+          chapters
+        },
+        override
       );
+
+      // Apply any direct chapter edits returned by the AI Editor right into the manuscript!
+      const updatedCount = Object.keys(result.chapterUpdates || {}).length;
+      if (updatedCount > 0 && onApplyChapterEdits) {
+        const label =
+          result.updatedChapterTitles.length === 1
+            ? result.updatedChapterTitles[0]
+            : `${result.updatedChapterTitles.length} kapitler`;
+        onApplyChapterEdits(result.chapterUpdates, label);
+      }
 
       const botMsg: Message = {
         id: `bot_${Date.now()}`,
         role: 'assistant',
-        text: replyText || "I'm here to help! Ask me anything about writing, formatting, or publishing with manus.",
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        text:
+          result.replyText ||
+          'Jeg er klar! Fortell meg hvilke kapitler du vil analysere eller redigere.',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        modelUsed: result.modelUsed,
+        updatedChapterTitles: result.updatedChapterTitles
       };
 
       setMessages((prev) => [...prev, botMsg]);
@@ -114,7 +255,7 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
         {
           id: `err_${Date.now()}`,
           role: 'assistant',
-          text: `⚠️ **Connection Note**: ${err.message || 'Unable to connect to Support AI service right now. Please try again.'}`,
+          text: `⚠️ **Tilkoblingsfeil**: ${err.message || 'Kunne ikke kontakte valgt AI-modell akkurat nå. Prøv igjen eller bytt modell øverst i vinduet.'}`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         }
       ]);
@@ -125,49 +266,124 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-end p-0 sm:p-4 bg-zinc-950/70 backdrop-blur-md animate-fade-in">
-      <div className="relative w-full max-w-xl h-full sm:h-[92vh] bg-white sm:rounded-3xl shadow-2xl border border-zinc-200 flex flex-col overflow-hidden">
+      <div className="relative w-full max-w-2xl h-full sm:h-[94vh] bg-white sm:rounded-3xl shadow-2xl border border-zinc-200 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="bg-gradient-to-r from-blue-950 via-zinc-900 to-slate-900 text-white p-5 flex items-center justify-between shrink-0 border-b border-white/10">
-          <div className="flex items-center gap-3">
-            <div className="relative">
+        <div className="bg-gradient-to-r from-blue-950 via-zinc-900 to-slate-900 text-white px-5 py-4 flex items-center justify-between shrink-0 border-b border-white/10">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative shrink-0">
               <div className="p-2.5 bg-blue-500/20 border border-blue-400/30 rounded-2xl text-blue-300">
                 <Bot className="w-6 h-6" />
               </div>
               <span className="absolute -bottom-1 -right-1 w-3.5 h-3.5 bg-emerald-500 border-2 border-zinc-900 rounded-full" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-extrabold tracking-tight">manus Expert AI Assistant</h2>
-                <span className="text-[9px] font-black uppercase bg-blue-500/30 text-blue-300 px-2 py-0.5 rounded-full border border-blue-400/30">
-                  Gemini 3.6 Flash
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base font-extrabold tracking-tight">manus AI Redaktør & Assistent</h2>
+                <span className="text-[9px] font-black uppercase bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full border border-emerald-400/30 truncate max-w-[220px]">
+                  {activeModelDisplay}
                 </span>
               </div>
-              <p className="text-xs text-zinc-300">
-                24/7 Publishing Help, KDP Guides & Feature Support
+              <p className="text-xs text-zinc-300 truncate">
+                Direkte manus-lesing, kapittelredigering & publiseringsstøtte
               </p>
             </div>
           </div>
 
-          <button
-            onClick={onClose}
-            className="p-2 text-zinc-400 hover:text-white rounded-full hover:bg-white/10 transition-colors"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {messages.length > 1 && (
+              <button
+                onClick={() => setMessages([buildWelcomeMessage()])}
+                title="Nullstill samtale"
+                className="p-2 text-zinc-400 hover:text-white rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              className="p-2 text-zinc-400 hover:text-white rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
-        {/* User Context Banner */}
-        <div className="bg-blue-50/80 px-4 py-2 border-b border-blue-100 flex items-center justify-between text-xs text-blue-900">
-          <span className="font-semibold flex items-center gap-1.5">
-            <User className="w-3.5 h-3.5 text-blue-600" />
-            {userProfile?.email || 'Author Workspace'}
-          </span>
-          <div className="flex items-center gap-3 text-[11px]">
-            <span className="bg-blue-200/80 text-blue-900 font-bold px-2 py-0.5 rounded-full uppercase text-[9px]">
-              {userProfile?.plan || 'Free'} Tier
+        {/* AI Model Picker Bar */}
+        <div className="bg-slate-900/95 text-white px-4 py-2.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-300 shrink-0">
+            <Cpu className="w-3.5 h-3.5 text-blue-400" />
+            <span>AI-modell:</span>
+          </label>
+          <select
+            value={selectedModelValue}
+            onChange={(e) => handleModelChange(e.target.value)}
+            disabled={loading}
+            className="flex-1 min-w-[220px] bg-slate-800 hover:bg-slate-750 text-white text-xs font-medium px-3 py-1.5 rounded-xl border border-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+          >
+            <option value="auto">
+              ⚡ Auto — Aktiv modell fra Innstillinger (
+              {openRouterKeyActive && openRouterActiveModel
+                ? `OpenRouter: ${openRouterActiveModel}`
+                : localStorage.getItem('preferred_gemini_model') || 'gemini-3.5-flash-lite'}
+              )
+            </option>
+
+            {openRouterKeyActive && (
+              <optgroup label={`OpenRouter (${openRouterModels.length || (openRouterActiveModel ? 1 : 0)} importerte modeller)`}>
+                {openRouterActiveModel &&
+                  !openRouterModels.some((m) => m.id === openRouterActiveModel) && (
+                    <option value={`openrouter:${openRouterActiveModel}`}>
+                      ★ {openRouterActiveModel} (Aktiv)
+                    </option>
+                  )}
+                {openRouterModels.map((m) => (
+                  <option key={m.id} value={`openrouter:${m.id}`}>
+                    {m.id === openRouterActiveModel ? '★ ' : ''}
+                    {m.name || m.id} ({m.id})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+
+            <optgroup label="Google Gemini (Direkte BYOK)">
+              {GEMINI_MODELS.map((gm) => (
+                <option key={gm.id} value={`gemini:${gm.id}`}>
+                  {gm.label}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        </div>
+
+        {/* Live Manuscript & Editor Context Banner */}
+        <div className="bg-blue-50/90 px-4 py-2 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950 shrink-0">
+          {hasOpenBook ? (
+            <div className="flex items-center gap-2 min-w-0">
+              <BookOpen className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span className="font-bold truncate max-w-[260px]">
+                «{bookTitle || 'Aktivt manus'}»
+              </span>
+              <span className="text-[11px] text-blue-700 shrink-0">
+                ({chapters.length} kap · ~{totalWords.toLocaleString()} ord)
+              </span>
+            </div>
+          ) : (
+            <span className="font-semibold flex items-center gap-1.5 text-blue-900">
+              <User className="w-3.5 h-3.5 text-blue-600" />
+              {userProfile?.email || 'Author Workspace'} · {bookCount} bøker
             </span>
-            <span>{bookCount} Manuscripts</span>
-          </div>
+          )}
+
+          {hasOpenBook && onApplyChapterEdits ? (
+            <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold px-2.5 py-0.5 rounded-full text-[10px] shrink-0">
+              <Sparkles className="w-3 h-3" />
+              Redaktør-tilgang AKTIV
+            </span>
+          ) : (
+            <span className="bg-blue-200/80 text-blue-900 font-bold px-2 py-0.5 rounded-full uppercase text-[9px] shrink-0">
+              {userProfile?.plan || 'BYOK'}
+            </span>
+          )}
         </div>
 
         {/* Messages Scroll Area */}
@@ -184,12 +400,28 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
               )}
 
               <div
-                className={`max-w-[85%] rounded-2xl p-4 text-xs leading-relaxed shadow-sm ${
+                className={`max-w-[88%] rounded-2xl p-4 text-xs leading-relaxed shadow-sm ${
                   msg.role === 'user'
                     ? 'bg-blue-600 text-white rounded-tr-none font-medium'
                     : 'bg-white border border-zinc-200/80 text-zinc-800 rounded-tl-none space-y-2'
                 }`}
               >
+                {msg.role === 'assistant' &&
+                  msg.updatedChapterTitles &&
+                  msg.updatedChapterTitles.length > 0 && (
+                    <div className="mb-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="text-[11px]">
+                        <span className="font-extrabold block">
+                          Endret direkte i manuset (Angre er tilgjengelig):
+                        </span>
+                        <span className="text-emerald-800">
+                          {msg.updatedChapterTitles.join(', ')}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                 {msg.role === 'user' ? (
                   <p className="whitespace-pre-wrap">{msg.text}</p>
                 ) : (
@@ -197,12 +429,18 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
                     <Markdown>{msg.text}</Markdown>
                   </div>
                 )}
+
                 <div
-                  className={`text-[9px] mt-1.5 font-sans ${
-                    msg.role === 'user' ? 'text-blue-200 text-right' : 'text-zinc-400 text-left'
+                  className={`flex items-center justify-between gap-3 text-[9px] mt-1.5 font-sans ${
+                    msg.role === 'user' ? 'text-blue-200 justify-end' : 'text-zinc-400'
                   }`}
                 >
-                  {msg.timestamp}
+                  <span>{msg.timestamp}</span>
+                  {msg.role === 'assistant' && msg.modelUsed && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 font-semibold truncate max-w-[220px]">
+                      {msg.modelUsed}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -221,7 +459,11 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
               </div>
               <div className="bg-white px-4 py-3 rounded-2xl border border-zinc-200 flex items-center gap-2">
                 <RefreshCw className="w-3.5 h-3.5 text-blue-600 animate-spin" />
-                <span className="font-semibold text-zinc-600">Consulting manus Publishing Knowledge Base...</span>
+                <span className="font-semibold text-zinc-600">
+                  {hasOpenBook
+                    ? `Leser manuset og tenker med ${activeModelDisplay}...`
+                    : `Tenker med ${activeModelDisplay}...`}
+                </span>
               </div>
             </div>
           )}
@@ -230,10 +472,10 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
         </div>
 
         {/* Quick Prompts */}
-        {messages.length < 4 && (
+        {messages.length < 3 && (
           <div className="px-4 py-2 bg-white border-t border-zinc-100 shrink-0">
             <p className="text-[10px] font-extrabold uppercase text-zinc-400 tracking-wider mb-2">
-              Suggested Support Topics
+              {hasOpenBook ? 'Hurtigvalg for aktivt manus' : 'Forslag til spørsmål'}
             </p>
             <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
               {quickPrompts.map((prompt, idx) => (
@@ -258,30 +500,41 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
               e.preventDefault();
               handleSendMessage();
             }}
-            className="flex items-center gap-2"
+            className="flex items-end gap-2"
           >
-            <input
-              type="text"
+            <textarea
+              rows={2}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="Ask anything about using manus..."
-              className="flex-1 px-4 py-3 bg-zinc-50 border border-zinc-200 rounded-2xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 text-zinc-900 placeholder:text-zinc-400"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSendMessage();
+                }
+              }}
+              placeholder={
+                hasOpenBook
+                  ? 'Skriv hvilke kapitler som skal analyseres eller endres (f.eks. «Forbedre dialogen i kap 4 og stram opp slutten av kap 6»)...'
+                  : 'Spør om hva som helst i manus...'
+              }
+              className="flex-1 px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-2xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 text-zinc-900 placeholder:text-zinc-400 resize-none leading-relaxed"
               disabled={loading}
             />
             <button
               type="submit"
               disabled={loading || !inputText.trim()}
               className="p-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-2xl transition-all shadow-md shrink-0 cursor-pointer"
+              title="Send (Enter)"
             >
               <Send className="w-4 h-4" />
             </button>
           </form>
           <div className="flex items-center justify-between text-[10px] text-zinc-400 mt-2 px-1">
-            <span className="flex items-center gap-1">
-              <ShieldCheck className="w-3 h-3 text-emerald-500" />
-              Powered by Gemini 3.6 Flash Server API
+            <span className="flex items-center gap-1 truncate max-w-[70%]">
+              <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" />
+              <span className="truncate">Aktiv motor: {activeModelDisplay}</span>
             </span>
-            <span>Multi-User Isolated Support Session</span>
+            <span className="shrink-0">Enter = send · Shift+Enter = linjeskift</span>
           </div>
         </div>
       </div>

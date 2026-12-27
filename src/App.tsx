@@ -11091,6 +11091,20 @@ export default function App() {
         onClose={() => setIsSupportAssistantOpen(false)}
         userProfile={userProfile}
         bookCount={savedProjects.length}
+        bookTitle={bookDetails.title}
+        language={bookDetails.language}
+        outline={outline}
+        chapters={chapters}
+        activeChapterId={activeChapterId}
+        customApiKey={customApiKey}
+        onApplyChapterEdits={(updatedContents, label) => {
+          pushHistorySnapshot(`Før AI-redaktør: ${label}`);
+          setChapters(prev =>
+            prev.map(c =>
+              updatedContents[c.id] !== undefined ? { ...c, content: updatedContents[c.id] } : c
+            )
+          );
+        }}
       />
 
       {/* Floating AI Support Assistant Launch Widget */}
