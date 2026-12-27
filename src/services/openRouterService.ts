@@ -241,34 +241,76 @@ export async function chatCompletion(
     throw new Error('No OpenRouter model selected. Import models and deploy one in Settings → AI Models.');
   }
 
-  const payload: Record<string, any> = {
-    model,
-    messages,
-    temperature: options.temperature ?? 0.7,
-    max_tokens: options.maxTokens ?? 8192
+  const buildPayload = (msgList: ChatMessage[], maxTok: number) => {
+    const p: Record<string, any> = {
+      model,
+      messages: msgList,
+      temperature: options.temperature ?? 0.7,
+      max_tokens: maxTok
+    };
+    if (options.responseFormat) {
+      p.response_format = { type: options.responseFormat };
+    }
+    if (options.stop?.length) {
+      p.stop = options.stop;
+    }
+    return p;
   };
-  if (options.responseFormat) {
-    payload.response_format = { type: options.responseFormat };
-  }
-  if (options.stop?.length) {
-    payload.stop = options.stop;
+
+  const runSingleCall = async (msgList: ChatMessage[], requestedMax: number) => {
+    let res = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: authHeaders(key),
+      body: JSON.stringify(buildPayload(msgList, requestedMax))
+    });
+    // If a model rejects 16384 max_tokens (e.g. 8K output cap), retry seamlessly with 8192
+    if (!res.ok && requestedMax > 8192 && (res.status === 400 || res.status === 422)) {
+      res = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
+        method: 'POST',
+        headers: authHeaders(key),
+        body: JSON.stringify(buildPayload(msgList, 8192))
+      });
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`OpenRouter chat failed (${res.status}): ${errText.slice(0, 300)}`);
+    }
+    return res.json();
+  };
+
+  const requestedMax = options.maxTokens ?? 16384;
+  let data = await runSingleCall(messages, requestedMax);
+  let accumulated = data?.choices?.[0]?.message?.content ?? '';
+  let finishReason = data?.choices?.[0]?.finish_reason;
+
+  // Auto-continue up to 2 times if truncated mid-response (e.g. 44-chapter outlines or reasoning models)
+  let continuations = 0;
+  while (
+    finishReason === 'length' &&
+    options.responseFormat !== 'json_object' &&
+    continuations < 2 &&
+    accumulated.trim().length > 0
+  ) {
+    continuations++;
+    const contMessages: ChatMessage[] = [
+      ...messages,
+      { role: 'assistant', content: accumulated },
+      { role: 'user', content: 'Continue directly from the exact word/character where you stopped. Do not repeat anything already written.' }
+    ];
+    try {
+      const nextData = await runSingleCall(contMessages, requestedMax);
+      const nextChunk = nextData?.choices?.[0]?.message?.content ?? '';
+      if (!nextChunk) break;
+      accumulated += nextChunk;
+      finishReason = nextData?.choices?.[0]?.finish_reason;
+      data = nextData;
+    } catch {
+      break;
+    }
   }
 
-  const res = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
-    method: 'POST',
-    headers: authHeaders(key),
-    body: JSON.stringify(payload)
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`OpenRouter chat failed (${res.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content ?? '';
   return {
-    content,
+    content: accumulated,
     model: data?.model || model,
     usage: data?.usage
   };

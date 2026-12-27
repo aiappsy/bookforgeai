@@ -213,7 +213,7 @@ function getAI(customApiKey?: string) {
             const wantsJson = request?.config?.responseMimeType === 'application/json';
             const result = await chatCompletion(messages, {
               temperature: typeof request?.config?.temperature === 'number' ? request.config.temperature : 0.7,
-              maxTokens: typeof request?.config?.maxOutputTokens === 'number' ? request.config.maxOutputTokens : 8192,
+              maxTokens: typeof request?.config?.maxOutputTokens === 'number' ? request.config.maxOutputTokens : 16384,
               responseFormat: wantsJson ? 'json_object' : undefined
             });
             return { text: result.content };
