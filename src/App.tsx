@@ -1432,6 +1432,8 @@ export default function App() {
   // Auth & BYOK User Settings state
   const [isUserSettingsOpen, setIsUserSettingsOpen] = useState(false);
   const [isSupportAssistantOpen, setIsSupportAssistantOpen] = useState(false);
+  const [importReviewTrigger, setImportReviewTrigger] = useState(0);
+  const [autoOpenEditorAfterImport, setAutoOpenEditorAfterImport] = useState(true);
 
   // Mobile & Sidebar UI state
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -2240,6 +2242,12 @@ export default function App() {
 
     setHistoryNotice(`Successfully imported & formatted ${newChapters.length} chapters from .md manuscript!`);
     setTimeout(() => setHistoryNotice(null), 5000);
+
+    // Automatically hand off newly imported full books to the AI Editor for review & Humanizer workflow
+    if (autoOpenEditorAfterImport) {
+      setIsSupportAssistantOpen(true);
+      setImportReviewTrigger(prev => prev + 1);
+    }
 
     // Automatically generate & fill Amazon Book Details from imported manuscript in the background
     const manuscriptSample = newChapters.slice(0, 4)
@@ -10839,13 +10847,24 @@ export default function App() {
             </div>
 
             {/* Bottom Actions */}
-            <div className="pt-3 border-t border-zinc-100 flex items-center justify-between gap-3">
-              <button
-                onClick={() => setShowMdImportModal(false)}
-                className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-xl text-xs font-semibold transition-colors"
-              >
-                Cancel
-              </button>
+            <div className="pt-3 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 flex-wrap">
+                <button
+                  onClick={() => setShowMdImportModal(false)}
+                  className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-xl text-xs font-semibold transition-colors"
+                >
+                  Cancel
+                </button>
+                <label className="inline-flex items-center gap-2 text-[11px] font-medium text-zinc-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoOpenEditorAfterImport}
+                    onChange={(e) => setAutoOpenEditorAfterImport(e.target.checked)}
+                    className="rounded border-zinc-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>Åpne AI-redaktør automatisk etter import (struktur, kontinuitet &amp; Humanizer)</span>
+                </label>
+              </div>
 
               <button
                 onClick={handleApplyImportedManuscript}
@@ -11132,6 +11151,8 @@ export default function App() {
           setHistoryNotice(`Endret boktittel til «${newTitle}».`);
           setTimeout(() => setHistoryNotice(null), 4000);
         }}
+        onOpenHumanizer={() => setViewMode('humanizer')}
+        importReviewTrigger={importReviewTrigger}
       />
 
       {/* Floating AI Support Assistant Launch Widget */}

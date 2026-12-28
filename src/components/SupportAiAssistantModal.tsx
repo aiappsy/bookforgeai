@@ -53,6 +53,8 @@ interface SupportAiAssistantModalProps {
   onDeleteChapters?: (ids: string[], titles: string[]) => void;
   onRenameChapters?: (renames: Record<string, string>) => void;
   onSetBookTitle?: (title: string) => void;
+  onOpenHumanizer?: () => void;
+  importReviewTrigger?: number;
 }
 
 const ASSISTANT_MODEL_STORAGE_KEY = 'manus_assistant_model_override';
@@ -93,7 +95,9 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
   onApplyChapterEdits,
   onDeleteChapters,
   onRenameChapters,
-  onSetBookTitle
+  onSetBookTitle,
+  onOpenHumanizer,
+  importReviewTrigger = 0
 }) => {
   const [selectedModelValue, setSelectedModelValue] = useState<string>(() => {
     try {
@@ -130,6 +134,8 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
   const [loading, setLoading] = useState(false);
   const chatBottomRef = useRef<HTMLDivElement>(null);
 
+  const lastHandledImportTriggerRef = useRef<number>(0);
+
   // Sync OpenRouter key + imported models whenever modal opens
   useEffect(() => {
     if (!isOpen) return;
@@ -138,6 +144,49 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
     setOpenRouterActiveModel(getSelectedModel());
     setOpenRouterModels(getCachedOpenRouterModels());
   }, [isOpen]);
+
+  // Auto-launch editorial review right after importing a full book (.md/.pdf/.docx/.epub)
+  useEffect(() => {
+    if (!isOpen || !importReviewTrigger || importReviewTrigger === lastHandledImportTriggerRef.current) return;
+    if (chapters.length === 0) return;
+    lastHandledImportTriggerRef.current = importReviewTrigger;
+
+    const suspectFrontMatter = chapters.filter((ch) =>
+      /^(innhold|innholdsfortegnelse|table of contents|toc|opphavsrett|copyright|forside|tittel|kolofon|om forfatteren)/i.test(
+        (ch.title || '').trim()
+      )
+    );
+    const hasSubtitles = chapters.some((ch) => /^kapittel\s+\d+\s*[:–—-]\s*\S+/i.test((ch.title || '').trim()));
+    const fmList = suspectFrontMatter.map((c) => `«${c.title}»`).join(', ');
+
+    const introMsg: Message = {
+      id: `import_welcome_${Date.now()}`,
+      role: 'assistant',
+      text:
+        `📥 **Nytt manus importert: «${bookTitle || 'Aktivt manus'}»** (${chapters.length} kapitler, ~${totalWords.toLocaleString()} ord).\n\n` +
+        `Jeg har koblet meg på som AI-redaktør og starter nå en **rask førstekontroll** av struktur, kontinuitet, språk/AI-mønstre og neste steg mot **Humanizer Studio**.` +
+        (suspectFrontMatter.length > 0
+          ? `\n\n⚠️ **Oppdaget mulig forside/innholdsfortegnelse:** ${fmList} — si fra hvis du vil at jeg skal slette den direkte.`
+          : '') +
+        (hasSubtitles
+          ? `\n\nℹ️ **Kapittelnavn oppdaget** (f.eks. *«${chapters.find((c) => /^kapittel\s+\d+\s*[:–—-]/i.test((c.title || '').trim()))?.title}»*). Be meg fjerne dem hvis du bare vil ha *Kapittel 1, Kapittel 2...*`
+          : ''),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+
+    setMessages([introMsg]);
+
+    const autoPrompt =
+      `Jeg har nettopp importert hele boken «${bookTitle || 'Aktivt manus'}» (${chapters.length} kapitler, ca. ${totalWords.toLocaleString()} ord). ` +
+      `IKKE endre eller slett noen kapitler ennå — gi meg først en kort, skarp førstekontroll av:\n` +
+      `1. **Struktur og importstøy** (finnes det innholdsfortegnelse, forside/kolofon, duplikate kapitteltitler eller redaksjonsnotater som bør fjernes?)\n` +
+      `2. **De 3–5 viktigste redaktør- og kontinuitetsfunnene** (konkrete kapittelnumre).\n` +
+      `3. **Språk & AI-preg (Humanizer-vurdering)**: hvilke kapitler har mest gjentakelser, klisjeer eller stivt/AI-preget språk og bør sendes gjennom Anti-AI Humanizer Studio?\n` +
+      `4. **Anbefalt neste steg** (konkret sjekkliste jeg kan be deg utføre direkte i appen).`;
+
+    void handleSendMessage(autoPrompt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, importReviewTrigger, chapters.length]);
 
   // Keep welcome message fresh when no user messages have been sent yet and book changes
   useEffect(() => {
@@ -525,12 +574,26 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
           <div ref={chatBottomRef} />
         </div>
 
-        {/* Quick Prompts */}
-        {messages.length < 3 && (
+        {/* Quick Prompts + Humanizer Shortcut */}
+        {messages.length < 4 && (
           <div className="px-4 py-2 bg-white border-t border-zinc-100 shrink-0">
-            <p className="text-[10px] font-extrabold uppercase text-zinc-400 tracking-wider mb-2">
-              {hasOpenBook ? 'Hurtigvalg for aktivt manus' : 'Forslag til spørsmål'}
-            </p>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <p className="text-[10px] font-extrabold uppercase text-zinc-400 tracking-wider">
+                {hasOpenBook ? 'Hurtigvalg for aktivt manus' : 'Forslag til spørsmål'}
+              </p>
+              {hasOpenBook && onOpenHumanizer && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenHumanizer();
+                  }}
+                  className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  Åpne Humanizer Studio
+                </button>
+              )}
+            </div>
             <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
               {quickPrompts.map((prompt, idx) => (
                 <button
