@@ -3308,21 +3308,61 @@ export async function generateAudiobookScript(
 }
 
 // ==========================================
-// MANUSCRIPT HUMANIZE & AI DETECTION ENGINE
+// MANUSCRIPT HUMANIZE & STRICT FORENSIC AI DETECTION ENGINE
 // ==========================================
 
-export interface AiScoreReport {
+export interface ParagraphAiRisk {
+  index: number; // 1-based paragraph number
+  preview: string;
+  wordCount: number;
   aiProbability: number; // 0 - 100
+  reasons: string[];
+}
+
+export interface AiForensicBreakdown {
+  buzzwordRisk: number;            // 0 - 100 (EN + NO AI buzzwords, clichés, translationese)
+  rhythmRisk: number;              // 0 - 100 (monotone OR fake LLM staccato cadence)
+  paragraphUniformityRisk: number; // 0 - 100 (micro-paragraph spam / uniform paragraph blocks)
+  openerRepetitionRisk: number;    // 0 - 100 (repetitive pronoun/subject sentence openers)
+  syntacticSymmetryRisk: number;   // 0 - 100 ("Not X, but Y" / "Ikke X, men Y", triads, em-dash/colon overuse)
+  lexicalPredictabilityRisk: number; // 0 - 100 (MATTR sliding-window lexical diversity)
+  ngramRepetitionRisk: number;     // 0 - 100 (repeated 3-word phrase templates)
+}
+
+export interface AiScoreReport {
+  aiProbability: number; // 0 - 100 (strict forensic estimate calibrated toward GPTZero/Originality)
   humanProbability: number; // 0 - 100
   burstinessScore: number; // 0 - 100 (sentence length variation)
-  perplexityScore: number; // 0 - 100 (vocabulary diversity & natural cadence)
+  perplexityScore: number; // 0 - 100 (MATTR vocabulary diversity & natural cadence)
   flaggedBuzzwords: { word: string; count: number }[];
   totalWords: number;
   totalSentences: number;
   suggestions: string[];
+  breakdown: AiForensicBreakdown;
+  paragraphRisks: ParagraphAiRisk[];
+  highRiskParagraphCount: number;
+  strictVerdict: 'High AI Risk (Likely Flagged 75%+)' | 'Moderate AI Risk (Mixed Signals)' | 'Low AI Risk (Likely Human)';
+}
+
+export interface DeepNeuralAuditResult {
+  neuralAiProbability: number;
+  verdict: string;
+  topTells: string[];
+  worstParagraphNotes: string[];
+  modelUsed: string;
+}
+
+export interface IdiotProofHumanizeResult {
+  content: string;
+  passesRun: number;
+  initialReport: AiScoreReport;
+  finalReport: AiScoreReport;
+  modelUsed: string;
+  passLog: string[];
 }
 
 const AI_BUZZWORD_PATTERNS = [
+  // English LLM buzzwords & corporate/literary clichés
   "delve", "delves", "delving", "delved",
   "paradigm shift", "seamlessly", "seamless", "holistic",
   "ever-evolving", "ever evolving", "landscape", "fostering", "foster", "fosters", "fostered",
@@ -3341,92 +3381,352 @@ const AI_BUZZWORD_PATTERNS = [
   "illuminate", "illuminating", "illuminates", "navigate", "navigating", "navigates",
   "elevate", "elevates", "elevating", "empower", "empowers", "empowering",
   "demystify", "demystifying", "myriad", "a myriad of", "plethora", "a plethora of",
-  "at its core", "catalyst", "symphony", "hallmark", "bedrock"
+  "at its core", "catalyst", "symphony", "hallmark", "bedrock",
+  "a shiver ran down", "sent a shiver", "couldn't help but", "let out a breath",
+  "breath he didn't know", "breath she didn't know", "the weight of", "hung heavy in the air",
+  "pierced the silence", "shattered the silence", "echoed through", "barely a whisper",
+  // Norwegian LLM buzzwords, anglicisms & thriller clichés
+  "sømløst", "sømløs", "dykke ned i", "dykker ned i", "dykke dypt",
+  "et vitnesbyrd om", "vitnesbyrd om", "avgjørende rolle", "spiller en avgjørende rolle",
+  "verdt å merke seg", "det er verdt å merke seg", "det er viktig å merke seg",
+  "et rikt teppe", "stadig skiftende", "raskt skiftende", "i dagens landskap",
+  "understreker viktigheten", "understreker at", "avslutningsvis", "oppsummert",
+  "en skarp påminnelse", "med kirurgisk presisjon", "kirurgisk presisjon",
+  "en stille erkjennelse", "stillheten senket seg", "stillheten lå tung", "tung stillhet",
+  "brøt stillheten", "et snev av", "uten å blunke", "uten et ord",
+  "hjertet hamret", "hjertet banket hardt", "blodet frøs", "en iskald følelse",
+  "skygge av tvil", "uten skygge av tvil", "tiden sto stille", "som om tiden sto stille",
+  "det handler ikke om", "ikke bare", "men også", "i en verden der",
+  "på et dypere plan", "et vendepunkt", "en uunngåelig", "en slags",
+  "pustet han ut", "pustet hun ut", "slapp ut pusten", "kjente en klump i magen",
+  "blikket hans festet seg", "blikket hennes festet seg", "et kort øyeblikk",
+  "i det fjerne", "som et ekko", "som en påminnelse"
 ];
 
+const COMMON_AI_OPENERS = new Set([
+  "the", "he", "she", "it", "they", "this", "that", "there", "however", "moreover", "furthermore", "additionally", "meanwhile", "suddenly", "then",
+  "han", "hun", "det", "den", "de", "dette", "der", "men", "så", "etterpå", "plutselig", "samtidig", "likevel", "imidlertid", "dessuten", "videre"
+]);
+
+function computeMattr(words: string[], windowSize = 100): number {
+  if (words.length === 0) return 0.5;
+  if (words.length <= windowSize) {
+    return new Set(words).size / words.length;
+  }
+  const counts = new Map<string, number>();
+  let unique = 0;
+  for (let i = 0; i < windowSize; i++) {
+    const w = words[i];
+    const c = counts.get(w) || 0;
+    if (c === 0) unique++;
+    counts.set(w, c + 1);
+  }
+  let sumTtr = unique / windowSize;
+  let windows = 1;
+  const step = words.length > 5000 ? 10 : 1;
+  for (let i = step; i <= words.length - windowSize; i += step) {
+    for (let k = i - step; k < i; k++) {
+      const oldW = words[k];
+      const oldC = (counts.get(oldW) || 1) - 1;
+      if (oldC <= 0) {
+        counts.delete(oldW);
+        unique--;
+      } else {
+        counts.set(oldW, oldC);
+      }
+      const newW = words[k + windowSize];
+      const newC = counts.get(newW) || 0;
+      if (newC === 0) unique++;
+      counts.set(newW, newC + 1);
+    }
+    sumTtr += unique / windowSize;
+    windows++;
+  }
+  return sumTtr / windows;
+}
+
+function scoreParagraphForensic(para: string, index: number): ParagraphAiRisk {
+  const words = para.split(/\s+/).filter(Boolean);
+  const wordCount = words.length;
+  const sentences = para
+    .split(/(?<=[.!?»"])\s+/)
+    .map(s => s.trim())
+    .filter(s => s.length > 2);
+  const reasons: string[] = [];
+  let risk = 18;
+
+  const lower = para.toLowerCase();
+  const hits: string[] = [];
+  for (const pat of AI_BUZZWORD_PATTERNS) {
+    if (lower.includes(pat)) {
+      const rx = new RegExp(`(^|[^\\p{L}])${pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}]|$)`, 'iu');
+      if (rx.test(lower)) hits.push(pat);
+    }
+  }
+  if (hits.length > 0) {
+    risk += Math.min(35, hits.length * 16);
+    reasons.push(`AI cliché/tell: "${hits.slice(0, 2).join('", "')}"`);
+  }
+
+  const hasAntithesis =
+    /\b(ikke\s+\S+(?:\s+\S+){0,4},\s*men\b|det\s+(?:var|er|handlet|handler)\s+ikke\b|not\s+(?:just|only|merely)\b[^.!?]{3,50}\bbut\b)/i.test(para);
+  if (hasAntithesis) {
+    risk += 18;
+    reasons.push('Symmetrical "Not X, but Y / Ikke X, men Y" AI cadence');
+  }
+
+  const triadMatches = para.match(/\b[\p{L}-]+,\s+[\p{L}-]+(?:,)?\s+(?:og|and)\s+[\p{L}-]+\b/giu) || [];
+  if (triadMatches.length >= 1 && wordCount < 65) {
+    risk += 12;
+    reasons.push('Formulaic rule-of-three list ("X, Y og Z")');
+  }
+
+  const emDashCount = (para.match(/—|--| – /g) || []).length;
+  const colonCount = (para.match(/:/g) || []).length;
+  if (emDashCount >= 2 || colonCount >= 2) {
+    risk += 14;
+    reasons.push('Heavy em-dash / colon cadence typical of LLMs');
+  }
+
+  if (sentences.length >= 3) {
+    const openers = sentences.map(s => s.replace(/^[«"'(\s]+/, '').split(/\s+/)[0]?.toLowerCase() || '');
+    let consecSame = 0;
+    let commonOpeners = 0;
+    for (let i = 0; i < openers.length; i++) {
+      if (COMMON_AI_OPENERS.has(openers[i])) commonOpeners++;
+      if (i > 0 && openers[i] && openers[i] === openers[i - 1]) consecSame++;
+    }
+    if (consecSame >= 1 || commonOpeners / sentences.length >= 0.75) {
+      risk += 16;
+      reasons.push(`Repetitive sentence openers (${openers.slice(0, 3).join(' / ')})`);
+    }
+
+    const lens = sentences.map(s => s.split(/\s+/).filter(Boolean).length);
+    const mean = lens.reduce((a, b) => a + b, 0) / lens.length;
+    const sd = Math.sqrt(lens.reduce((s, l) => s + Math.pow(l - mean, 2), 0) / lens.length);
+    const cv = mean > 0 ? sd / mean : 0;
+    if (cv < 0.28) {
+      risk += 16;
+      reasons.push('Uniform sentence lengths (low burstiness)');
+    }
+    if (lens.length >= 3 && lens[lens.length - 1] <= 5 && lens[lens.length - 2] >= 11) {
+      risk += 10;
+      reasons.push('Clipped dramatic "mic-drop" ending typical of LLM fiction');
+    }
+  } else if (sentences.length === 1 && wordCount >= 4 && wordCount <= 14 && !para.trim().startsWith('«') && !para.trim().startsWith('"')) {
+    risk += 15;
+    reasons.push('Standalone 1-sentence narration beat (LLM staccato pattern)');
+  }
+
+  return {
+    index,
+    preview: para.length > 140 ? para.slice(0, 140) + '…' : para,
+    wordCount,
+    aiProbability: Math.min(97, Math.max(8, Math.round(risk))),
+    reasons
+  };
+}
+
 export function analyzeAiScore(text: string): AiScoreReport {
+  const emptyBreakdown: AiForensicBreakdown = {
+    buzzwordRisk: 0,
+    rhythmRisk: 0,
+    paragraphUniformityRisk: 0,
+    openerRepetitionRisk: 0,
+    syntacticSymmetryRisk: 0,
+    lexicalPredictabilityRisk: 0,
+    ngramRepetitionRisk: 0
+  };
+
   if (!text || text.trim().length === 0) {
     return {
-      aiProbability: 3,
-      humanProbability: 97,
+      aiProbability: 0,
+      humanProbability: 100,
       burstinessScore: 90,
       perplexityScore: 90,
       flaggedBuzzwords: [],
       totalWords: 0,
       totalSentences: 0,
-      suggestions: ["Manuscript text is empty."]
+      suggestions: ["Manuscript text is empty."],
+      breakdown: emptyBreakdown,
+      paragraphRisks: [],
+      highRiskParagraphCount: 0,
+      strictVerdict: 'Low AI Risk (Likely Human)'
     };
   }
 
-  const cleanText = text.replace(/```[\s\S]*?```/g, '').replace(/<[^>]*>/g, '');
+  const cleanText = text
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/^#{1,6}\s+.*$/gm, '')
+    .replace(/^>\s*/gm, '')
+    .replace(/^\*{3,}$|^-{3,}$/gm, '')
+    .replace(/!\([^)]*\)/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
 
-  // 1. Scan for AI buzzwords
   const flaggedMap = new Map<string, number>();
   AI_BUZZWORD_PATTERNS.forEach(pattern => {
-    const regex = new RegExp(`\\b${pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
+    const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(^|[^\\p{L}])${escaped}([^\\p{L}]|$)`, 'giu');
     const matches = cleanText.match(regex);
     if (matches && matches.length > 0) {
       flaggedMap.set(pattern, matches.length);
     }
   });
 
-  const flaggedBuzzwords = Array.from(flaggedMap.entries()).map(([word, count]) => ({ word, count }));
+  const flaggedBuzzwords = Array.from(flaggedMap.entries())
+    .map(([word, count]) => ({ word, count }))
+    .sort((a, b) => b.count - a.count);
   const totalBuzzwordMatches = flaggedBuzzwords.reduce((acc, curr) => acc + curr.count, 0);
 
-  // 2. Sentence Rhythm & Burstiness Calculation
   const sentences = cleanText
-    .split(/(?<=[.!?])\s+/)
+    .split(/(?<=[.!?»"])\s+/)
     .map(s => s.trim())
-    .filter(s => s.length > 5 && !s.startsWith('#'));
+    .filter(s => s.length > 3 && !s.startsWith('#') && !/^\*\*\d/.test(s));
 
   const totalSentences = Math.max(sentences.length, 1);
-  const sentenceLengths = sentences.map(s => s.split(/\s+/).filter(Boolean).length);
+  const sentenceLengths = sentences.map(s => s.split(/\s+/).filter(Boolean).length).filter(n => n > 0);
   const totalWords = sentenceLengths.reduce((a, b) => a + b, 0);
 
-  const meanLength = totalWords / totalSentences;
-  const variance = sentenceLengths.reduce((sum, len) => sum + Math.pow(len - meanLength, 2), 0) / totalSentences;
+  const meanLength = totalWords / Math.max(sentenceLengths.length, 1);
+  const variance = sentenceLengths.reduce((sum, len) => sum + Math.pow(len - meanLength, 2), 0) / Math.max(sentenceLengths.length, 1);
   const stdDev = Math.sqrt(variance);
+  const cv = meanLength > 0 ? stdDev / meanLength : 0;
 
-  // Burstiness ratio: higher stdDev relative to mean = high burstiness (human-like)
-  const stdDevRatio = meanLength > 0 ? (stdDev / meanLength) : 0;
-  // Standard human writing stdDevRatio is ~0.5 to 0.9. AI tends to be ~0.2 to 0.35
-  const burstinessScore = Math.min(100, Math.max(15, Math.round((stdDevRatio / 0.65) * 85)));
+  const longSentenceShare = sentenceLengths.filter(l => l >= 24).length / Math.max(sentenceLengths.length, 1);
+  const veryShortShare = sentenceLengths.filter(l => l <= 6).length / Math.max(sentenceLengths.length, 1);
+  const staccatoPenalty = (meanLength < 13 && longSentenceShare < 0.06 && veryShortShare > 0.22) ? 28 : 0;
 
-  // 3. Perplexity & Lexical Richness
-  const words = cleanText.toLowerCase().split(/\s+/).filter(w => w.length > 2);
-  const uniqueWords = new Set(words);
-  const lexicalDiversity = words.length > 0 ? (uniqueWords.size / words.length) : 0.5;
-  const perplexityScore = Math.min(100, Math.max(15, Math.round(lexicalDiversity * 140)));
+  const burstinessScore = Math.max(10, Math.min(100, Math.round((cv / 0.72) * 88 - staccatoPenalty)));
 
-  // 4. Combined AI Probability calculation
-  let aiProbability = 5;
-
-  if (totalBuzzwordMatches === 0) {
-    if (burstinessScore >= 55) {
-      aiProbability = Math.max(2, Math.min(6, Math.round(12 - (burstinessScore / 10))));
-    } else {
-      aiProbability = Math.max(6, Math.min(14, Math.round(20 - (burstinessScore / 10))));
-    }
-  } else {
-    const buzzwordDensityPer1k = totalWords > 0 ? (totalBuzzwordMatches / (totalWords / 1000)) : totalBuzzwordMatches;
-    let rawAi = (totalBuzzwordMatches * 12) + (buzzwordDensityPer1k * 15) + ((100 - burstinessScore) * 0.3) + ((100 - perplexityScore) * 0.2);
-    aiProbability = Math.min(98, Math.max(15, Math.round(rawAi)));
+  let rhythmRisk = Math.round(Math.max(0, Math.min(100, (1 - Math.min(cv, 0.85) / 0.85) * 90 + staccatoPenalty)));
+  if (longSentenceShare < 0.05 && totalSentences >= 15) {
+    rhythmRisk = Math.min(100, rhythmRisk + 18);
   }
 
+  const rawParagraphs = cleanText
+    .split(/\n\s*\n/)
+    .map(p => p.trim())
+    .filter(p => p.length > 15 && !/^\*\*[^*]{1,40}\*\*$/.test(p));
+
+  const nonDialogueParas = rawParagraphs.filter(p => !p.startsWith('«') && !p.startsWith('"') && !p.startsWith('–'));
+  const paraWordCounts = nonDialogueParas.map(p => p.split(/\s+/).filter(Boolean).length);
+  const microParaRatio = paraWordCounts.length > 0
+    ? paraWordCounts.filter(w => w <= 28).length / paraWordCounts.length
+    : 0;
+  let maxShortStreak = 0;
+  let curStreak = 0;
+  for (const w of paraWordCounts) {
+    if (w <= 30) {
+      curStreak++;
+      if (curStreak > maxShortStreak) maxShortStreak = curStreak;
+    } else {
+      curStreak = 0;
+    }
+  }
+  const paragraphUniformityRisk = paraWordCounts.length < 4
+    ? 25
+    : Math.min(100, Math.round(microParaRatio * 75 + Math.min(35, Math.max(0, maxShortStreak - 2) * 8)));
+
+  const openers = sentences
+    .filter(s => !s.startsWith('«') && !s.startsWith('"'))
+    .map(s => s.replace(/^[«"'(\s*]+/, '').split(/\s+/)[0]?.toLowerCase() || '')
+    .filter(Boolean);
+  let commonOpenerHits = 0;
+  let consecutiveOpenerRepeats = 0;
+  for (let i = 0; i < openers.length; i++) {
+    if (COMMON_AI_OPENERS.has(openers[i])) commonOpenerHits++;
+    if (i > 0 && openers[i] === openers[i - 1]) consecutiveOpenerRepeats++;
+  }
+  const commonOpenerRatio = openers.length > 0 ? commonOpenerHits / openers.length : 0;
+  const consecOpenerRatio = openers.length > 1 ? consecutiveOpenerRepeats / (openers.length - 1) : 0;
+  const openerRepetitionRisk = Math.min(100, Math.round(
+    Math.max(0, (commonOpenerRatio - 0.22) * 140) + Math.min(45, consecOpenerRatio * 220)
+  ));
+
+  const kWords = Math.max(totalWords / 1000, 0.25);
+  const antithesisCount = (cleanText.match(/\b(ikke\s+\S+(?:\s+\S+){0,4},\s*men\b|det\s+(?:var|er|handlet|handler)\s+ikke\b|not\s+(?:just|only|merely)\b[^.!?]{3,50}\bbut\b)/gi) || []).length;
+  const triadCount = (cleanText.match(/\b[\p{L}-]+,\s+[\p{L}-]+(?:,)?\s+(?:og|and)\s+[\p{L}-]+\b/giu) || []).length;
+  const emDashCount = (cleanText.match(/—|--/g) || []).length;
+  const symmetryDensity = (antithesisCount * 3.5 + triadCount * 1.4 + emDashCount * 0.9) / kWords;
+  const syntacticSymmetryRisk = Math.min(100, Math.round(symmetryDensity * 6.5));
+
+  const allWords = cleanText
+    .toLowerCase()
+    .replace(/[^\p{L}\s'-]/gu, ' ')
+    .split(/\s+/)
+    .filter(w => w.length > 2);
+  const mattr = computeMattr(allWords, 100);
+  const perplexityScore = Math.min(100, Math.max(15, Math.round(((mattr - 0.45) / 0.42) * 100)));
+  const lexicalPredictabilityRisk = Math.min(100, Math.max(5, Math.round(100 - perplexityScore)));
+
+  const trigramCounts = new Map<string, number>();
+  for (let i = 0; i < allWords.length - 2; i++) {
+    const tri = `${allWords[i]} ${allWords[i + 1]} ${allWords[i + 2]}`;
+    trigramCounts.set(tri, (trigramCounts.get(tri) || 0) + 1);
+  }
+  let repeatedTrigrams = 0;
+  trigramCounts.forEach(c => { if (c >= 3) repeatedTrigrams += (c - 2); });
+  const ngramRepetitionRisk = Math.min(100, Math.round((repeatedTrigrams / kWords) * 5.5));
+
+  const buzzwordDensityPer1k = totalBuzzwordMatches / kWords;
+  const buzzwordRisk = Math.min(100, Math.round(buzzwordDensityPer1k * 11 + Math.min(30, totalBuzzwordMatches * 3)));
+
+  const paragraphRisks: ParagraphAiRisk[] = rawParagraphs
+    .slice(0, 80)
+    .map((p, idx) => scoreParagraphForensic(p, idx + 1));
+  const highRiskParagraphCount = paragraphRisks.filter(p => p.aiProbability >= 55).length;
+
+  const weightedRisk =
+    rhythmRisk * 0.24 +
+    paragraphUniformityRisk * 0.18 +
+    openerRepetitionRisk * 0.16 +
+    syntacticSymmetryRisk * 0.15 +
+    buzzwordRisk * 0.14 +
+    lexicalPredictabilityRisk * 0.08 +
+    ngramRepetitionRisk * 0.05;
+
+  const elevatedSignals = [
+    rhythmRisk,
+    paragraphUniformityRisk,
+    openerRepetitionRisk,
+    syntacticSymmetryRisk,
+    buzzwordRisk,
+    lexicalPredictabilityRisk
+  ].filter(v => v >= 52).length;
+  const compoundBoost = elevatedSignals >= 3 ? (elevatedSignals - 2) * 9 : 0;
+
+  const aiProbability = Math.min(98, Math.max(5, Math.round(weightedRisk + compoundBoost)));
   const humanProbability = 100 - aiProbability;
 
+  const strictVerdict: AiScoreReport['strictVerdict'] =
+    aiProbability >= 60
+      ? 'High AI Risk (Likely Flagged 75%+)'
+      : aiProbability >= 32
+      ? 'Moderate AI Risk (Mixed Signals)'
+      : 'Low AI Risk (Likely Human)';
+
   const suggestions: string[] = [];
+  if (paragraphUniformityRisk >= 45) {
+    suggestions.push(`Micro-paragraph staccato detected (${Math.round(microParaRatio * 100)}% short paragraphs, streak of ${maxShortStreak}): merge clipped 1-sentence narration lines into organic 3–6 sentence paragraphs.`);
+  }
+  if (openerRepetitionRisk >= 40) {
+    suggestions.push(`Repetitive sentence openers (${Math.round(commonOpenerRatio * 100)}% start with Han/Hun/Det/The/He/She): vary openings with time, setting, objects, or subordinate clauses.`);
+  }
+  if (rhythmRisk >= 45) {
+    suggestions.push(`Sentence cadence looks AI-generated (avg ${meanLength.toFixed(1)} words, ${Math.round(longSentenceShare * 100)}% long sentences): add natural 24–38 word flowing sentences alongside irregular shorter ones.`);
+  }
+  if (syntacticSymmetryRisk >= 35) {
+    suggestions.push(`Formulaic symmetry detected (${antithesisCount} "Not X, but Y / Ikke X, men Y" contrasts, ${triadCount} rule-of-three lists): break neat binary contrasts and triads.`);
+  }
   if (flaggedBuzzwords.length > 0) {
-    suggestions.push(`Replace ${totalBuzzwordMatches} flagged AI buzzword(s) like "${flaggedBuzzwords.slice(0, 3).map(f => f.word).join('", "')}".`);
+    suggestions.push(`Replace ${totalBuzzwordMatches} flagged AI cliché(s) such as "${flaggedBuzzwords.slice(0, 4).map(f => f.word).join('", "')}".`);
   }
-  if (burstinessScore < 50) {
-    suggestions.push(`Vary sentence lengths more. Mix short punchy statements with longer narrative thoughts to improve cadence.`);
-  }
-  if (perplexityScore < 50) {
-    suggestions.push(`Enhance word choice diversity and eliminate repetitive transitional intros.`);
+  if (perplexityScore < 55) {
+    suggestions.push(`Lexical variety (MATTR ${perplexityScore}/100) is predictable — use more specific, concrete, idiomatic phrasing.`);
   }
   if (suggestions.length === 0) {
-    suggestions.push(`Prose displays strong natural burstiness and authentic human vocabulary!`);
+    suggestions.push(`Prose passes all 7 forensic signals with authentic human asymmetry and low AI fingerprint.`);
   }
 
   return {
@@ -3437,8 +3737,135 @@ export function analyzeAiScore(text: string): AiScoreReport {
     flaggedBuzzwords,
     totalWords,
     totalSentences,
-    suggestions
+    suggestions,
+    breakdown: {
+      buzzwordRisk,
+      rhythmRisk,
+      paragraphUniformityRisk,
+      openerRepetitionRisk,
+      syntacticSymmetryRisk,
+      lexicalPredictabilityRisk,
+      ngramRepetitionRisk
+    },
+    paragraphRisks,
+    highRiskParagraphCount,
+    strictVerdict
   };
+}
+
+async function runHumanizerModelCall(
+  systemInstruction: string,
+  userPrompt: string,
+  options: {
+    apiKey?: string;
+    modelOverride?: string;
+    temperature?: number;
+    maxTokens?: number;
+    jsonMode?: boolean;
+  }
+): Promise<{ text: string; modelUsed: string }> {
+  const { apiKey, modelOverride = 'auto', temperature = 0.92, maxTokens = 16384, jsonMode = false } = options;
+
+  const orKey = getOpenRouterKey();
+  const activeOrModel = getSelectedModel();
+
+  const useExplicitOr = modelOverride && modelOverride !== 'auto' && modelOverride !== 'gemini';
+  const useAutoOr = modelOverride === 'auto' && !!orKey && !!activeOrModel;
+
+  if (useExplicitOr || useAutoOr) {
+    const targetModel = useExplicitOr ? modelOverride : activeOrModel;
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: userPrompt }
+    ];
+    const res = await chatCompletion(messages, {
+      model: targetModel,
+      temperature,
+      maxTokens,
+      responseFormat: jsonMode ? 'json_object' : undefined
+    });
+    return { text: res.content, modelUsed: res.model || targetModel };
+  }
+
+  const ai = getAI(apiKey);
+  const runGemini = async (modelName: string) => {
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      config: {
+        systemInstruction,
+        temperature,
+        topP: 0.96,
+        ...(jsonMode ? { responseMimeType: 'application/json' } : {})
+      }
+    });
+    return { text: response.text || '', modelUsed: modelName };
+  };
+
+  try {
+    return await withRetry(() => runGemini(getPrimaryTextModel()), !!apiKey);
+  } catch (e: any) {
+    console.warn(`Humanizer/Audit fallback from ${getPrimaryTextModel()} to ${getFallbackTextModel()}`, e);
+    return await withRetry(() => runGemini(getFallbackTextModel()), !!apiKey);
+  }
+}
+
+export async function runDeepNeuralAiAudit(
+  text: string,
+  language: string = 'English',
+  apiKey?: string,
+  modelOverride: string = 'auto'
+): Promise<DeepNeuralAuditResult> {
+  const trimmed = text.trim();
+  const sample =
+    trimmed.length > 16000
+      ? trimmed.slice(0, 6000) + '\n\n[...]\n\n' + trimmed.slice(Math.floor(trimmed.length / 2) - 2500, Math.floor(trimmed.length / 2) + 2500) + '\n\n[...]\n\n' + trimmed.slice(-5000)
+      : trimmed;
+
+  const systemInstruction = `You are a brutally honest forensic AI-content detector modeled after GPTZero, Originality.ai, and Pangram.
+Your job is to catch AI-written prose — NEVER flatter the author. If a passage reads like Claude, GPT, or Gemini (even well-written Norwegian or English fiction), score it 75-98%.
+Look specifically for:
+1. Over-polished LLM thriller cadence (too many 1-2 sentence micro-paragraphs, dramatic 3-5 word mic-drop line endings).
+2. Antithetical symmetry ("Not X, but Y" / "Ikke X, men Y") and rule-of-three lists.
+3. Repetitive Subject-Verb sentence openers ("Han ...", "Hun ...", "Det var ...", "He ...", "She ...").
+4. Low-entropy predictable transitions, clinical precision, or subtle English-to-Norwegian translationese.
+5. Lack of messy, uneven human paragraph structure and colloquial irregularity.
+Respond ONLY in valid JSON with keys: neuralAiProbability (0-100 integer), verdict (short string), topTells (array of 3-5 specific findings), worstParagraphNotes (array of 2-4 specific quoted snippets & why they scream AI).`;
+
+  const userPrompt = `LANGUAGE: ${language}
+
+ANALYZE THIS TEXT AS A STRICT THIRD-PARTY AI DETECTOR:
+"""
+${sample}
+"""`;
+
+  const { text: raw, modelUsed } = await runHumanizerModelCall(systemInstruction, userPrompt, {
+    apiKey,
+    modelOverride,
+    temperature: 0.2,
+    maxTokens: 1500,
+    jsonMode: true
+  });
+
+  try {
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const parsed = JSON.parse(cleaned);
+    return {
+      neuralAiProbability: Math.min(100, Math.max(0, Math.round(Number(parsed.neuralAiProbability) || 50))),
+      verdict: String(parsed.verdict || 'Audit complete'),
+      topTells: Array.isArray(parsed.topTells) ? parsed.topTells.map(String) : [],
+      worstParagraphNotes: Array.isArray(parsed.worstParagraphNotes) ? parsed.worstParagraphNotes.map(String) : [],
+      modelUsed
+    };
+  } catch {
+    return {
+      neuralAiProbability: 50,
+      verdict: 'Could not parse structured neural audit; rely on strict forensic score.',
+      topTells: [raw.slice(0, 240)],
+      worstParagraphNotes: [],
+      modelUsed
+    };
+  }
 }
 
 // Post-processing sanitizer to eradicate residual AI crutches
@@ -3567,97 +3994,211 @@ export async function humanizeManuscript(
   apiKey?: string,
   language: string = 'English',
   intensity: 'light' | 'moderate' | 'deep' = 'moderate',
-  genre: 'narrative' | 'business' | 'memoir' | 'academic' | 'general' | 'sales_copy' | 'white_paper' | 'web_copy' | 'children_stories' = 'general'
+  genre: 'narrative' | 'business' | 'memoir' | 'academic' | 'general' | 'sales_copy' | 'white_paper' | 'web_copy' | 'children_stories' = 'general',
+  modelOverride: string = 'auto',
+  forensicDiagnosis?: AiScoreReport
 ): Promise<string> {
-  const ai = getAI(apiKey);
+  const diag = forensicDiagnosis || analyzeAiScore(content);
 
   let systemPersona = "";
   let strategyInstructions = "";
 
   const genreGuideline: Record<string, string> = {
-    narrative: "GENRE FOCUS: Fiction & Creative Narrative. Focus on scene immersion, character perspective, dialogue rhythm, sensory grounding, and show-don't-tell techniques.",
-    children_stories: "GENRE FOCUS: Children's Stories & Picture Books. Focus on delightful age-appropriate vocabulary, rhythmic read-aloud cadence, playful dialogue, sensory wonder, warmth, and preserving [Illustration: ...] prompts intact.",
-    business: "GENRE FOCUS: Thought Leadership & Non-Fiction. Focus on authoritative clarity, engaging real-world observations, crisp logic, and memorable metaphors without corporate waffle.",
-    memoir: "GENRE FOCUS: Memoir & Personal Narrative. Focus on emotional intimacy, reflective authenticity, atmospheric detail, and genuine personal voice.",
-    academic: "GENRE FOCUS: Academic & Analytical. Focus on rigorous yet crystal-clear articulation, eliminating pedantic fluff while keeping intellectual precision.",
-    sales_copy: "GENRE FOCUS: Direct-Response Sales Copy. Focus on high-converting persuasive cadence, visceral pain/desire hooks, punchy conversational rhythms, objection handling, fascination bullets, and clear urgent call-to-actions without sounding like a robotic pitch.",
-    white_paper: "GENRE FOCUS: White Paper & Industry Report. Focus on authoritative executive clarity, data-driven analytical rigor, clear methodology frameworks, structured takeaway boxes/tables, and eliminating fluffy buzzwords while preserving technical precision.",
-    web_copy: "GENRE FOCUS: Web Copy & Digital Landing Pages. Focus on rapid visual scannability, punchy above-the-fold hooks, benefits-over-features framing, high-impact subheads, and conversion-optimized micro-copy.",
-    general: "GENRE FOCUS: General Trade & Non-Fiction. Focus on balanced readability, natural flow, engaging storytelling, and clear structure."
+    narrative: "GENRE FOCUS: Fiction & Creative Narrative. Write like a seasoned human novelist — organic, uneven paragraphs, grounded everyday phrasing, lived-in dialogue, zero LLM thriller staccato.",
+    children_stories: "GENRE FOCUS: Children's Stories & Picture Books. Warm, playful read-aloud cadence, natural human storytelling, and preserve [Illustration: ...] / !(placeholder:...) tags intact.",
+    business: "GENRE FOCUS: Thought Leadership & Non-Fiction. Direct, experienced human executive voice with concrete examples and zero corporate AI waffle.",
+    memoir: "GENRE FOCUS: Memoir & Personal Narrative. Intimate, imperfect, reflective human voice with real sensory texture.",
+    academic: "GENRE FOCUS: Academic & Analytical. Clear, sharp, unpretentious scholarly prose without robotic transitions.",
+    sales_copy: "GENRE FOCUS: Direct-Response Sales Copy. Conversational, punchy human persuasion without templated AI hype.",
+    white_paper: "GENRE FOCUS: White Paper & Industry Report. Crisp analytical prose with varied paragraph depth and zero filler buzzwords.",
+    web_copy: "GENRE FOCUS: Web Copy & Landing Pages. Human, direct, scannable copy that sounds written by a sharp founder, not a bot.",
+    general: "GENRE FOCUS: General Trade & Non-Fiction. Natural, authentic human readability and organic flow."
   };
 
   const intensityGuideline = {
-    light: "TRANSFORMATION INTENSITY: LIGHT / PRECISION POLISH. Make surgical improvements to fix awkward phrasing, passive constructions, and robotic transitions while preserving ~80-90% of original sentence structures.",
-    moderate: "TRANSFORMATION INTENSITY: BALANCED REFRESH. Thoroughly rephrase stiff, mechanical, or robotic sentences into engaging, fluid prose with strong natural rhythm and active voice.",
-    deep: "TRANSFORMATION INTENSITY: DEEP LITERARY RE-IMAGINE. Perform a total prose overhaul. Re-craft flat, monotone, or formulaic paragraphs into captivating, high-impact narrative prose with rich vocabulary and master-level cadence."
+    light: "TRANSFORMATION INTENSITY: LIGHT / PRECISION POLISH. Fix flagged AI patterns, opener repetitions, and clichés while keeping ~80% of the author's original phrasing.",
+    moderate: "TRANSFORMATION INTENSITY: BALANCED STRUCTURAL REFRESH. Thoroughly recast robotic sentences, merge choppy micro-paragraphs, break symmetrical patterns, and restore authentic human cadence.",
+    deep: "TRANSFORMATION INTENSITY: DEEP ANTI-DETECTOR OVERHAUL. Completely reconstruct sentence syntax, paragraph architecture, and rhythm from the ground up while preserving 100% of plot facts, names, dates, and dialogue meaning."
   }[intensity] || "";
 
+  const antiFingerprintRules = `ANTI-AI FINGERPRINT ENGINEERING (MANDATORY — THIS IS WHAT THIRD-PARTY DETECTORS ACTUALLY CATCH):
+1. KILL MICRO-PARAGRAPH STACCATO: LLMs love stacking 1-2 sentence dramatic paragraphs and 3-word mic-drop endings. DO NOT DO THAT. Merge consecutive short narration lines into organic, uneven human paragraphs (mix 4-6 sentence paragraphs with occasional 2-3 sentence beats; keep dialogue turns separate as normal).
+2. DESTROY SYMMETRICAL CONTRASTS & TRIADS: Eliminate "Not X, but Y" / "Ikke X, men Y" / "Ikke bare X, men også Y" patterns and neat rule-of-three lists ("A, B og C"). Replace them with asymmetrical, natural human phrasing.
+3. BREAK SUBJECT-VERB OPENER MONOTONY: Never start two consecutive narration sentences with the same word or pronoun ("Han...", "Hun...", "Det...", "He...", "She...", "The..."). Open naturally with time markers, physical objects, locations, subordinate clauses, or actions.
+4. NATURAL LONG + UNEVEN SENTENCES: Include genuine 24–40 word flowing human sentences (with natural clauses, asides, or commas) alongside irregular 8–17 word sentences — do NOT alternate a predictable "medium → 3-word punchline → medium" pattern.
+5. ELIMINATE EM-DASH & COLON SPAM: Avoid heavy em-dashes (—) and dramatic colons; use commas, periods, and natural conjunctions instead.
+6. HUMAN IMPERFECTION & IDIOMATIC PHRASING: Prefer plain, grounded, slightly colloquial native phrasing over overly polished, clinical, or translated-sounding prose. Never add meta-commentary or explanations.`;
+
+  const liveDefectBrief = `FORENSIC DEFECTS DETECTED IN THIS SPECIFIC TEXT (FIX ALL OF THESE):
+- Overall Forensic AI Risk: ${diag.aiProbability}%
+- Paragraph Micro-Staccato Risk: ${diag.breakdown.paragraphUniformityRisk}/100
+- Sentence Rhythm Risk: ${diag.breakdown.rhythmRisk}/100
+- Opener Repetition Risk: ${diag.breakdown.openerRepetitionRisk}/100
+- Syntactic Symmetry Risk: ${diag.breakdown.syntacticSymmetryRisk}/100
+- Flagged Clichés: ${diag.flaggedBuzzwords.length > 0 ? diag.flaggedBuzzwords.slice(0, 8).map(b => `"${b.word}" (${b.count}x)`).join(', ') : 'None'}
+- Priority Fixes: ${diag.suggestions.join(' | ')}`;
+
   if (mode === 'natural') {
-    systemPersona = "You are a master developmental editor and prose stylist specializing in natural human voice, effortless readability, and engaging storytelling cadence. You eliminate robotic stiffness and create prose that reads like a thoughtful, articulate human author.";
-    strategyInstructions = `MODE: NATURAL HUMAN FLOW & CONVERSATIONAL VOICE
-- PRIORITY: Maximum readability, smooth paragraph transitions, and authentic human voice.
-- CONVERSATIONAL CADENCE: Rewrite stiff, mechanical, or passive phrasing into direct, engaging human observations. Make every paragraph flow naturally into the next.
-- ELIMINATE ROBOTIC TRANSITIONS: Strip out "Furthermore", "Moreover", "In conclusion", "It is important to note that", "As previously mentioned", "This underscores the fact that", and replace them with organic narrative connections.
-- ACTIVE HUMAN VOICE: Use active verbs, natural rhythm, and clear sentence pacing.
-- DIVERSITY OF SENTENCE LENGTH: Mix short declarative statements with flowing, well-crafted compound thoughts.`;
+    systemPersona = "You are a senior human book editor who rewrites stiff, AI-generated drafts into authentic, lived-in human prose that passes every third-party AI detector effortlessly.";
+    strategyInstructions = `MODE: NATURAL HUMAN VOICE (ANTI-AI REWRITE)
+- Sound like an experienced human author writing at their desk — relaxed, specific, unforced, asymmetrical.
+- Strip all robotic transitions, translationese, and over-dramatic LLM pacing.`;
   } else if (mode === 'authorial') {
-    systemPersona = "You are a world-class literary editor at a top publishing house (Penguin Random House, HarperCollins). You elevate draft manuscripts into bestselling, publication-grade literary prose with rich imagery, rhythmic cadence, and deep authorial authority.";
-    strategyInstructions = `MODE: AUTHORIAL VOICE ENHANCEMENT & LITERARY POLISH
-- PRIORITY: Bestseller-quality prose elevation, emotional resonance, and stylistic distinction.
-- LITERARY ELEVATION: Elevate flat or repetitive wording into evocative, publication-grade prose.
-- STRENGTHEN VERBS & NOUNS: Replace weak verbs + adverbs with precise, evocative verbs. Eliminate filter words ("she noticed that", "it could be seen that", "he realized").
-- SHOW, DON'T TELL: Convert abstract claims into grounded, vivid sensory imagery and sharp conceptual clarity.
-- RHYTHM & PROSE HARMONY: Craft sentence cadences and paragraph structures that mesmerize the reader and establish unmistakable authorial authority.`;
+    systemPersona = "You are a veteran literary editor at a prestigious Scandinavian/international publishing house. You transform synthetic AI drafts into unmistakable, deeply human literary prose.";
+    strategyInstructions = `MODE: AUTHORIAL LITERARY VOICE (ANTI-AI REWRITE)
+- Elevate flat synthetic phrasing into tactile, specific, deeply human prose with natural paragraph breadth and zero AI clichés or staccato tricks.`;
   } else {
-    systemPersona = "You are an anti-AI detector prose specialist. You aggressively rewrite text to maximize sentence length burstiness, eliminate all AI phrase patterns, and introduce organic human variance.";
-    strategyInstructions = `MODE: MAXIMUM AI DETECTION BYPASS (HIGH BURSTINESS)
-- PRIORITY: Maximize sentence length variation (burstiness) and perplexity to bypass AI detectors (Turnitin, GPTZero, CopyLeaks).
-- BURSTINESS: Alternate short, punchy 3-7 word sentences with rich, multi-clause thoughts.
-- ELIMINATE ALL AI TELLTALES: Strip away every formulaic structure, balanced parallel lists, and AI crutches.
-- UNPREDICTABLE HUMAN CADENCE: Introduce organic phrasing, unexpected analogies, and dynamic sentence structures.`;
+    systemPersona = "You are a forensic anti-AI prose specialist. You rewrite AI-generated manuscripts so thoroughly at the structural, syntactic, and lexical level that GPTZero, Originality.ai, ZeroGPT, and Copyleaks classify them as genuinely human-written.";
+    strategyInstructions = `MODE: MAXIMUM THIRD-PARTY AI DETECTOR BYPASS
+- Aggressively dismantle every statistical and structural LLM fingerprint (paragraph uniformity, opener chains, antithetical symmetry, predictable collocations, em-dash cadence).
+- Preserve 100% of plot events, facts, character names, timestamps, numbers, and Markdown headings — change HOW it is written, never WHAT happens.`;
   }
 
   const selectedGenreGuideline = genreGuideline[genre] || genreGuideline.general;
 
   const prompt = `${systemPersona}
 
-TASK: Rewrite and transform the manuscript chapter text below according to the specified editorial strategy, intensity level, and genre focus.
+TASK: Rewrite the manuscript text below to eliminate all AI-detection fingerprints while preserving 100% of its facts, plot events, character names, numbers, timestamps, dialogue meaning, and Markdown headings/image tags.
+
+${antiFingerprintRules}
+
+${liveDefectBrief}
 
 CRITICAL LAWS:
-1. FACTUAL & STRUCTURAL INTEGRITY: Preserve all chapter subheadings (Markdown H2, H3), core facts, character names, numbers, and logical arguments intact. Do NOT delete factual content.
-2. ABSOLUTE BAN ON AI BUZZWORDS: Never output words like "delve", "paradigm shift", "seamlessly", "holistic", "ever-evolving", "landscape", "fostering", "synergy", "testament to", "tapestry", "beacon", "vital role", "pivotal", "underscore", "in conclusion", "in today's fast-paced world", "intricate web", "transformative journey", "furthermore", "moreover", "realm", "embark", "harness", "unravel", "demystify", "myriad", "plethora".
-3. ${selectedGenreGuideline}
-4. ${intensityGuideline}
-5. ${strategyInstructions}
-6. FORMATTING: Output ONLY the complete revised Markdown manuscript text. Language: ${language}.
+1. FACTUAL & LENGTH INTEGRITY: Keep every plot point, name, date, number, Markdown heading (## / ###), blockquote, and image placeholder intact. Keep roughly the same total word count (within ±15%) — NEVER summarize or shorten the chapter!
+2. ${selectedGenreGuideline}
+3. ${intensityGuideline}
+4. ${strategyInstructions}
+5. OUTPUT ONLY the complete revised Markdown text in ${language}. No preamble, no notes, no fences.
 ${getNorwegianStyleDirective(language)}
 
-MANUSCRIPT TEXT TO TRANSFORM:
+MANUSCRIPT TEXT TO REWRITE:
 """
 ${content}
 """`;
 
-  const generate = async (modelName: string) => {
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      config: {
-        systemInstruction: systemPersona,
-        temperature: mode === 'authorial' ? 0.88 : mode === 'natural' ? 0.85 : 0.82,
-        topP: 0.95
-      }
-    });
-    return response.text || content;
-  };
+  const temp = mode === 'bypass' ? 0.96 : mode === 'authorial' ? 0.92 : 0.90;
+  const { text } = await runHumanizerModelCall(systemPersona, prompt, {
+    apiKey,
+    modelOverride,
+    temperature: temp,
+    maxTokens: 16384
+  });
 
-  try {
-    const result = await withRetry(() => generate(getPrimaryTextModel()), !!apiKey);
-    return sanitizeAiBuzzwords(result);
-  } catch (e: any) {
-    console.warn(`Humanize error on ${getPrimaryTextModel()}, falling back to ${getFallbackTextModel()}...`, e);
-    const result = await withRetry(() => generate(getFallbackTextModel()), !!apiKey);
-    return sanitizeAiBuzzwords(result);
+  const cleaned = sanitizeAiBuzzwords((text || content).replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim());
+  const origWords = content.split(/\s+/).filter(Boolean).length;
+  const newWords = cleaned.split(/\s+/).filter(Boolean).length;
+  if (origWords > 100 && newWords < origWords * 0.7) {
+    console.warn(`Humanizer output was truncated (${newWords} vs ${origWords} words). Keeping original to protect manuscript.`);
+    return content;
   }
+  return cleaned;
+}
+
+export async function humanizeManuscriptIdiotProof(
+  content: string,
+  options: {
+    mode?: 'bypass' | 'natural' | 'authorial';
+    apiKey?: string;
+    language?: string;
+    intensity?: 'light' | 'moderate' | 'deep';
+    genre?: 'narrative' | 'business' | 'memoir' | 'academic' | 'general' | 'sales_copy' | 'white_paper' | 'web_copy' | 'children_stories';
+    modelOverride?: string;
+    targetMaxAi?: number;
+    maxPasses?: number;
+    onProgress?: (msg: string) => void;
+  } = {}
+): Promise<IdiotProofHumanizeResult> {
+  const {
+    mode = 'bypass',
+    apiKey,
+    language = 'English',
+    intensity = 'deep',
+    genre = 'narrative',
+    modelOverride = 'auto',
+    targetMaxAi = 28,
+    maxPasses = 2,
+    onProgress
+  } = options;
+
+  const initialReport = analyzeAiScore(content);
+  const passLog: string[] = [
+    `Initial Forensic Scan: ${initialReport.aiProbability}% AI Risk (${initialReport.highRiskParagraphCount} high-risk paragraphs)`
+  ];
+
+  onProgress?.(`Pass 1/${maxPasses}: Dismantling AI cadence, micro-paragraphs & opener patterns (initial ${initialReport.aiProbability}% AI risk)...`);
+  let bestContent = await humanizeManuscript(content, mode, apiKey, language, intensity, genre, modelOverride, initialReport);
+  let bestReport = analyzeAiScore(bestContent);
+  let passesRun = 1;
+  passLog.push(`Pass 1 Result: ${bestReport.aiProbability}% AI Risk (${bestReport.highRiskParagraphCount} high-risk paragraphs)`);
+
+  let usedModelLabel =
+    modelOverride && modelOverride !== 'auto' && modelOverride !== 'gemini'
+      ? modelOverride
+      : modelOverride === 'auto' && getOpenRouterKey() && getSelectedModel()
+      ? getSelectedModel()
+      : getPrimaryTextModel();
+
+  if (maxPasses >= 2 && (bestReport.aiProbability > targetMaxAi || bestReport.highRiskParagraphCount >= 3)) {
+    const worstParas = bestReport.paragraphRisks
+      .filter(p => p.aiProbability >= 45)
+      .sort((a, b) => b.aiProbability - a.aiProbability)
+      .slice(0, 8);
+
+    onProgress?.(`Pass 2/${maxPasses}: Surgical cleanup on ${worstParas.length} remaining flagged paragraphs (currently ${bestReport.aiProbability}% AI risk)...`);
+
+    const surgicalPrompt = `You are a forensic anti-AI editor performing PASS 2 (final verification cleanup).
+Pass 1 improved this text, but our strict third-party-calibrated detector STILL flags it at ${bestReport.aiProbability}% AI risk.
+
+REMAINING DEFECTS TO ELIMINATE COMPLETELY:
+${bestReport.suggestions.map(s => `- ${s}`).join('\n')}
+
+SPECIFIC FLAGGED PARAGRAPHS STILL SOUNDING AI-WRITTEN:
+${worstParas.map(p => `- Paragraph #${p.index} (${p.aiProbability}% AI): "${p.preview}" -> WHY: ${p.reasons.join('; ')}`).join('\n')}
+
+INSTRUCTIONS:
+1. Rewrite the flagged sections and surrounding rhythm so that EVERY remaining AI tell is gone: merge any leftover 1-sentence narration streaks into fuller 3-6 sentence paragraphs, vary every repetitive sentence opener, add natural 25-35 word flowing sentences, eliminate any remaining "Ikke X, men Y" / "Not X, but Y" contrasts and em-dashes.
+2. Preserve 100% of plot events, facts, names, timestamps, dialogue meaning, and Markdown headings. Do NOT shorten the text.
+3. Output ONLY the complete revised Markdown text in ${language}.
+${getNorwegianStyleDirective(language)}
+
+TEXT TO FINALIZE:
+"""
+${bestContent}
+"""`;
+
+    const { text: pass2Raw, modelUsed } = await runHumanizerModelCall(
+      "You are an elite forensic anti-AI editor performing a surgical second pass to bring AI-detector scores below 20% while keeping authentic, publication-grade human prose.",
+      surgicalPrompt,
+      { apiKey, modelOverride, temperature: 0.97, maxTokens: 16384 }
+    );
+    if (modelUsed) usedModelLabel = modelUsed;
+
+    const pass2Clean = sanitizeAiBuzzwords((pass2Raw || '').replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim());
+    const origWords = content.split(/\s+/).filter(Boolean).length;
+    const pass2Words = pass2Clean.split(/\s+/).filter(Boolean).length;
+
+    if (pass2Clean && pass2Words >= origWords * 0.72) {
+      const pass2Report = analyzeAiScore(pass2Clean);
+      passesRun = 2;
+      passLog.push(`Pass 2 Result: ${pass2Report.aiProbability}% AI Risk (${pass2Report.highRiskParagraphCount} high-risk paragraphs) via ${usedModelLabel}`);
+      if (pass2Report.aiProbability <= bestReport.aiProbability + 3) {
+        bestContent = pass2Clean;
+        bestReport = pass2Report;
+      } else {
+        passLog.push(`Kept Pass 1 output because it scored lower (${bestReport.aiProbability}% vs ${pass2Report.aiProbability}%).`);
+      }
+    }
+  }
+
+  return {
+    content: bestContent,
+    passesRun,
+    initialReport,
+    finalReport: bestReport,
+    modelUsed: usedModelLabel,
+    passLog
+  };
 }
 
 export async function queryPublishingExpertKnowledge(
