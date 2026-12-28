@@ -33,6 +33,9 @@ interface Message {
   timestamp: string;
   modelUsed?: string;
   updatedChapterTitles?: string[];
+  deletedChapterTitles?: string[];
+  renamedChapterSummary?: string[];
+  newBookTitle?: string;
 }
 
 interface SupportAiAssistantModalProps {
@@ -47,6 +50,9 @@ interface SupportAiAssistantModalProps {
   activeChapterId?: string;
   customApiKey?: string;
   onApplyChapterEdits?: (updates: Record<string, string>, label: string) => void;
+  onDeleteChapters?: (ids: string[], titles: string[]) => void;
+  onRenameChapters?: (renames: Record<string, string>) => void;
+  onSetBookTitle?: (title: string) => void;
 }
 
 const ASSISTANT_MODEL_STORAGE_KEY = 'manus_assistant_model_override';
@@ -84,7 +90,10 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
   chapters = [],
   activeChapterId,
   customApiKey,
-  onApplyChapterEdits
+  onApplyChapterEdits,
+  onDeleteChapters,
+  onRenameChapters,
+  onSetBookTitle
 }) => {
   const [selectedModelValue, setSelectedModelValue] = useState<string>(() => {
     try {
@@ -111,7 +120,7 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
     id: 'welcome',
     role: 'assistant',
     text: hasOpenBook
-      ? `👋 **Hei! Jeg er din AI-redaktør og manus-ekspert.**\n\nJeg har direkte tilgang til boken **«${bookTitle || 'Aktivt manus'}»** (${chapters.length} kapitler, ~${totalWords.toLocaleString()} ord).\n\n- **Lektoratmelding / analyse**: Be meg vurdere hele manuset eller spesifikke kapitler — du trenger **ikke** lime inn teksten.\n- **Direkte redigering**: Si f.eks. *«Stram opp kapittel 3 og gjør dialogen mer naturlig»* eller *«Fiks kontinuiteten i kap 5 og 7»*, så oppdaterer jeg kapitlene direkte i manuset (med full Angre-støtte).`
+      ? `👋 **Hei! Jeg er din AI-redaktør og manus-ekspert.**\n\nJeg har direkte tilgang til boken **«${bookTitle || 'Aktivt manus'}»** (${chapters.length} kapitler, ~${totalWords.toLocaleString()} ord).\n\n- **Lektoratmelding / analyse**: Be meg vurdere hele manuset eller spesifikke kapitler — du trenger **ikke** lime inn teksten.\n- **Direkte redigering & struktur**: Be meg f.eks. *«Stram opp kapittel 3»*, *«Slett innholdsfortegnelsen»*, *«Fjern kapittelnavn»* eller *«Bytt tittel til ...»*, så utfører jeg det direkte i manuset (med full Angre-støtte).`
       : `👋 **Hei! Jeg er din manus AI-redaktør og publiseringsassistent.**\n\nÅpne en bok så kan jeg lese og redigere kapitlene dine direkte, eller spør meg om funksjoner, KDP-publisering og arbeidsflyt.`,
     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   });
@@ -166,7 +175,10 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
     if (openRouterKeyActive && openRouterActiveModel) {
       return `Auto (OpenRouter: ${openRouterActiveModel})`;
     }
-    const prefGemini = localStorage.getItem('preferred_gemini_model') || 'gemini-3.5-flash-lite';
+    const prefGemini =
+      localStorage.getItem('user_preferred_gemini_model') ||
+      localStorage.getItem('preferred_gemini_model') ||
+      'gemini-3.5-flash-lite';
     return `Auto (${prefGemini})`;
   })();
 
@@ -237,6 +249,23 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
         onApplyChapterEdits(result.chapterUpdates, label);
       }
 
+      // Apply structural edits: delete chapters (e.g. TOC/front-matter), rename chapters, set book title
+      const deletedCount = (result.deletedChapterIds || []).length;
+      if (deletedCount > 0 && onDeleteChapters) {
+        onDeleteChapters(result.deletedChapterIds, result.deletedChapterTitles);
+      }
+
+      const renameEntries = Object.entries(result.renamedChapters || {});
+      if (renameEntries.length > 0 && onRenameChapters) {
+        onRenameChapters(result.renamedChapters);
+      }
+
+      if (result.newBookTitle && onSetBookTitle) {
+        onSetBookTitle(result.newBookTitle);
+      }
+
+      const renamedChapterSummary = renameEntries.map(([, newTitle]) => newTitle);
+
       const botMsg: Message = {
         id: `bot_${Date.now()}`,
         role: 'assistant',
@@ -245,7 +274,10 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
           'Jeg er klar! Fortell meg hvilke kapitler du vil analysere eller redigere.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         modelUsed: result.modelUsed,
-        updatedChapterTitles: result.updatedChapterTitles
+        updatedChapterTitles: result.updatedChapterTitles,
+        deletedChapterTitles: result.deletedChapterTitles,
+        renamedChapterSummary,
+        newBookTitle: result.newBookTitle
       };
 
       setMessages((prev) => [...prev, botMsg]);
@@ -324,7 +356,9 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
               ⚡ Auto — Aktiv modell fra Innstillinger (
               {openRouterKeyActive && openRouterActiveModel
                 ? `OpenRouter: ${openRouterActiveModel}`
-                : localStorage.getItem('preferred_gemini_model') || 'gemini-3.5-flash-lite'}
+                : localStorage.getItem('user_preferred_gemini_model') ||
+                  localStorage.getItem('preferred_gemini_model') ||
+                  'gemini-3.5-flash-lite'}
               )
             </option>
 
@@ -407,17 +441,37 @@ export const SupportAiAssistantModal: React.FC<SupportAiAssistantModalProps> = (
                 }`}
               >
                 {msg.role === 'assistant' &&
-                  msg.updatedChapterTitles &&
-                  msg.updatedChapterTitles.length > 0 && (
+                  ((msg.updatedChapterTitles && msg.updatedChapterTitles.length > 0) ||
+                    (msg.deletedChapterTitles && msg.deletedChapterTitles.length > 0) ||
+                    (msg.renamedChapterSummary && msg.renamedChapterSummary.length > 0) ||
+                    Boolean(msg.newBookTitle)) && (
                     <div className="mb-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-start gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                      <div className="text-[11px]">
+                      <div className="text-[11px] space-y-0.5">
                         <span className="font-extrabold block">
                           Endret direkte i manuset (Angre er tilgjengelig):
                         </span>
-                        <span className="text-emerald-800">
-                          {msg.updatedChapterTitles.join(', ')}
-                        </span>
+                        {msg.updatedChapterTitles && msg.updatedChapterTitles.length > 0 && (
+                          <span className="text-emerald-800 block">
+                            Redigert: {msg.updatedChapterTitles.join(', ')}
+                          </span>
+                        )}
+                        {msg.deletedChapterTitles && msg.deletedChapterTitles.length > 0 && (
+                          <span className="text-emerald-800 block">
+                            Slettet: {msg.deletedChapterTitles.join(', ')}
+                          </span>
+                        )}
+                        {msg.renamedChapterSummary && msg.renamedChapterSummary.length > 0 && (
+                          <span className="text-emerald-800 block">
+                            Omdøpt ({msg.renamedChapterSummary.length}): {msg.renamedChapterSummary.slice(0, 4).join(', ')}
+                            {msg.renamedChapterSummary.length > 4 ? '...' : ''}
+                          </span>
+                        )}
+                        {msg.newBookTitle && (
+                          <span className="text-emerald-800 block">
+                            Ny boktittel: «{msg.newBookTitle}»
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}

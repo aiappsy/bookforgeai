@@ -249,6 +249,10 @@ export interface AssistantChatResult {
   replyText: string;
   chapterUpdates: Record<string, string>;
   updatedChapterTitles: string[];
+  deletedChapterIds: string[];
+  deletedChapterTitles: string[];
+  renamedChapters: Record<string, string>;
+  newBookTitle?: string;
   modelUsed: string;
 }
 
@@ -341,10 +345,10 @@ export async function chatWithSupportAssistant(
 You have DIRECT READ AND WRITE ACCESS to the author's currently open manuscript (provided below).
 NEVER tell the user to "paste the manuscript" if the manuscript chapters are provided below — READ them directly and respond with specific, concrete evidence, exact quotes, and chapter numbers!
 
-DIRECT CHAPTER EDITING CAPABILITY (CRITICAL):
-Whenever the author asks you to EDIT, FIX, REWRITE, IMPROVE, or CHANGE one or more chapters (e.g. "endre kapittel 4...", "forbedre dialogen i kap 2", "rett logikkfeilen i kapittel 9"), you MUST actually apply the changes directly using one of these exact block formats at the end of your reply:
+DIRECT MANUSCRIPT EDITING & STRUCTURAL CAPABILITIES (CRITICAL):
+Whenever the author asks you to EDIT, FIX, REWRITE, IMPROVE, DELETE, RENAME, or CHANGE the manuscript structure (e.g. "endre kapittel 4...", "slett innholdsfortegnelsen", "fjern kapittelnavn", "bytt tittel til Det grønne lyset", "rett logikkfeilen i kapittel 9"), you MUST actually perform the action using these exact block formats at the end of your reply:
 
-1. For targeted/surgical improvements (PREFERRED — preserves surrounding prose & illustrations):
+1. For targeted/surgical text edits (PREFERRED — preserves surrounding prose & illustrations):
 <<<PATCH_CHAPTER:chapterId>>>
 <<<FIND>>>
 exact verbatim text copied from that chapter
@@ -359,11 +363,24 @@ your improved replacement text
 complete revised chapter markdown text
 <<<END_REPLACE_CHAPTER>>>
 
-RULES:
+3. To DELETE an entire chapter/section (e.g. a Table of Contents / "Innhold" / "Innholdsfortegnelse", duplicate front-matter, copyright page, or unwanted chapter):
+<<<DELETE_CHAPTER:chapterId>>>
+
+4. To RENAME a chapter (e.g. strip chapter subtitles so "Kapittel 1: Grønt lys" becomes "Kapittel 1"):
+<<<RENAME_CHAPTER:chapterId>>>New chapter title<<<END_RENAME_CHAPTER>>>
+
+5. To CHANGE the book title:
+<<<SET_BOOK_TITLE:New Book Title>>>
+
+CRITICAL RULES:
+- When the author mentions "innholdsfortegnelsen", "TOC", "Innhold", "forside", or "kolofon", they mean the actual chapter/section inside the MANUSCRIPT (check the Chapter Directory above!) — NOT your own chat summary!
+- If the author asks to remove a Table of Contents that appears INSIDE the text of a chapter (rather than as its own chapter), use <<<PATCH_CHAPTER:id>>> to remove it. If it IS its own chapter, use <<<DELETE_CHAPTER:id>>>.
+- NEVER claim you deleted, renamed, or edited anything unless you actually emit the corresponding command block below! If you cannot find the target chapter/section in the directory or text, say so plainly and list what chapters exist.
+- If the author ONLY asks a question or asks for a status check (e.g. "har du slettet X?", "hva synes du?"), do NOT rewrite unrelated chapters unprompted! Only perform the exact edits requested.
 - Match the author's language (Norwegian Bokmål/Nynorsk or English).
 - Always use the exact chapter \`id="..."\` from the Chapter Directory above.
 - Never alter or delete \`![...](asset:...)\` illustration tags.
-- Before or after the edit blocks, briefly summarize what you analyzed and exactly what you changed in each chapter.
+- Before or after the edit blocks, briefly summarize exactly what you changed/deleted/renamed.
 - If the author is asking for an editorial review / critique / lektoratmelding without asking to modify text yet, deliver a thorough, concrete, evidence-based review citing exact chapters and quotes from the manuscript below.
 
 Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, Total Books: ${userContext?.bookCount || 0}.${manuscriptBlock}`;
@@ -482,10 +499,64 @@ Current User Context: User Email: ${userContext?.email || 'Guest'}, Mode: BYOK, 
   }
   visibleReply = visibleReply.replace(replaceRegex, '').trim();
 
+  // 3. Apply DELETE_CHAPTER blocks (safety: never allow deleting every chapter)
+  const deletedChapterIds: string[] = [];
+  const deletedChapterTitles: string[] = [];
+  const deleteRegex = /<<<DELETE_CHAPTER:([^>]+)>>>/g;
+  let dm: RegExpExecArray | null;
+  while ((dm = deleteRegex.exec(rawReply)) !== null) {
+    const chId = dm[1].trim();
+    if (
+      workingContents[chId] !== undefined &&
+      !deletedChapterIds.includes(chId) &&
+      chapters.length - deletedChapterIds.length > 1
+    ) {
+      deletedChapterIds.push(chId);
+      deletedChapterTitles.push(titleById[chId] || chId);
+      delete chapterUpdates[chId];
+      updatedTitlesSet.delete(titleById[chId] || chId);
+    }
+  }
+  visibleReply = visibleReply.replace(deleteRegex, '').trim();
+
+  // 4. Apply RENAME_CHAPTER blocks
+  const renamedChapters: Record<string, string> = {};
+  const renameRegex = /<<<RENAME_CHAPTER:([^>]+)>>>([\s\S]*?)<<<END_RENAME_CHAPTER>>>/g;
+  let rnm: RegExpExecArray | null;
+  while ((rnm = renameRegex.exec(rawReply)) !== null) {
+    const chId = rnm[1].trim();
+    const newTitle = rnm[2].trim().replace(/\s+/g, ' ');
+    if (
+      workingContents[chId] !== undefined &&
+      !deletedChapterIds.includes(chId) &&
+      newTitle.length > 0 &&
+      newTitle.length <= 160
+    ) {
+      renamedChapters[chId] = newTitle;
+    }
+  }
+  visibleReply = visibleReply.replace(renameRegex, '').trim();
+
+  // 5. Apply SET_BOOK_TITLE block
+  let newBookTitle: string | undefined;
+  const titleRegex = /<<<SET_BOOK_TITLE:([^>]+)>>>/g;
+  const tm = titleRegex.exec(rawReply);
+  if (tm) {
+    const candidate = tm[1].trim();
+    if (candidate.length > 0 && candidate.length <= 180) {
+      newBookTitle = candidate;
+    }
+  }
+  visibleReply = visibleReply.replace(titleRegex, '').trim();
+
   return {
     replyText: visibleReply || 'Endringene er utført direkte i manuset!',
     chapterUpdates,
     updatedChapterTitles: Array.from(updatedTitlesSet),
+    deletedChapterIds,
+    deletedChapterTitles,
+    renamedChapters,
+    newBookTitle,
     modelUsed
   };
 }

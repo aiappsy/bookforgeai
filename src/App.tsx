@@ -11105,6 +11105,33 @@ export default function App() {
             )
           );
         }}
+        onDeleteChapters={(ids, titles) => {
+          const label = titles.length === 1 ? titles[0] : `${titles.length} kapitler`;
+          pushHistorySnapshot(`Før AI-sletting: ${label}`);
+          const idSet = new Set(ids);
+          setChapters(prev => prev.filter(c => !idSet.has(c.id)));
+          if (activeChapterId && idSet.has(activeChapterId)) {
+            setActiveChapterId(null);
+            setViewMode('outline');
+          }
+          setHistoryNotice(`Slettet ${label}. Klikk Angre for å gjenopprette.`);
+          setTimeout(() => setHistoryNotice(null), 4000);
+        }}
+        onRenameChapters={(renames) => {
+          const count = Object.keys(renames).length;
+          pushHistorySnapshot(`Før AI-omdøping (${count} kap.)`);
+          setChapters(prev =>
+            prev.map(c => (renames[c.id] !== undefined ? { ...c, title: renames[c.id] } : c))
+          );
+          setHistoryNotice(`Omdøpte ${count} kapittel${count === 1 ? '' : 'ler'}. Klikk Angre for å gjenopprette.`);
+          setTimeout(() => setHistoryNotice(null), 4000);
+        }}
+        onSetBookTitle={(newTitle) => {
+          pushHistorySnapshot(`Før AI-tittelendring: ${newTitle}`);
+          setBookDetails(prev => ({ ...prev, title: newTitle }));
+          setHistoryNotice(`Endret boktittel til «${newTitle}».`);
+          setTimeout(() => setHistoryNotice(null), 4000);
+        }}
       />
 
       {/* Floating AI Support Assistant Launch Widget */}
