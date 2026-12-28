@@ -166,8 +166,8 @@ export function HumanizerStudio({
             intensity,
             genre,
             modelOverride,
-            targetMaxAi: 28,
-            maxPasses: 2,
+            targetMaxAi: 22,
+            maxPasses: 3,
             onProgress: (msg) => setHumanizeProgress(msg)
           });
           setHumanizedResult(res.content);
@@ -212,8 +212,8 @@ export function HumanizerStudio({
                 intensity,
                 genre,
                 modelOverride,
-                targetMaxAi: 28,
-                maxPasses: 2,
+                targetMaxAi: 22,
+                maxPasses: 3,
                 onProgress: (msg) => setHumanizeProgress(`Ch ${i + 1}/${doneChapters.length}: ${msg}`)
               });
               finalChContent = res.content;
@@ -583,7 +583,7 @@ export function HumanizerStudio({
                 <div>
                   <span className="flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    Idiot-Proof Auto-Pilot (2-Pass Verified Loop)
+                    Idiot-Proof Auto-Pilot (3-Pass Verified Loop + Micro-Paragraph Merger)
                   </span>
                   <span className="block text-[11px] font-normal text-emerald-800 mt-0.5">
                     Pass 1 restructures prose using live forensic defects → automatically re-scans → if any paragraphs still flag ≥45% AI, Pass 2 surgically fixes them while preserving 100% of plot &amp; facts.

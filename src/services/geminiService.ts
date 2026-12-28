@@ -4166,6 +4166,96 @@ ${content}
   return cleaned;
 }
 
+/**
+ * Deterministically merges consecutive short narration-only micro-paragraphs (1-2 sentences, <180 chars)
+ * into organic 3-5 sentence human paragraphs BEFORE the LLM rewrites transitions.
+ * Strictly preserves dialogue lines, headings, separators, blockquotes, lists, and image placeholders.
+ */
+function mergeMicroNarrationParagraphs(text: string): string {
+  const blocks = text.split(/\n{2,}/);
+  const out: string[] = [];
+
+  const isProtected = (b: string): boolean => {
+    const t = b.trim();
+    if (!t) return true;
+    if (/^(#{1,6}\s|>|\* \* \*|· · ·|---|===|!\[|\[Illustration|[-*]\s|\d+\.\s|```)/i.test(t)) return true;
+    if (/^[«"“„—–]/.test(t)) return true; // dialogue turn
+    if (/[«"“„]/.test(t) && t.length < 220) return true; // short dialogue beat
+    if (/^\d{2}\.\d{2}$/.test(t)) return true; // timestamp
+    return false;
+  };
+
+  const countSentences = (b: string): number =>
+    (b.match(/[.!?]+(?=\s|$)/g) || []).length;
+
+  let i = 0;
+  while (i < blocks.length) {
+    const cur = blocks[i].trim();
+    if (!cur) {
+      i++;
+      continue;
+    }
+    if (isProtected(cur)) {
+      out.push(cur);
+      i++;
+      continue;
+    }
+
+    // Group consecutive short narration blocks (aim for varied 3-5 sentence chunks, alternating target sizes)
+    const groupIdx = out.length;
+    const targetWords = groupIdx % 3 === 0 ? 78 : groupIdx % 3 === 1 ? 52 : 95;
+    let combined = cur;
+    let combinedWords = cur.split(/\s+/).filter(Boolean).length;
+    let mergedCount = 1;
+    i++;
+
+    while (i < blocks.length) {
+      const next = blocks[i].trim();
+      if (!next) {
+        i++;
+        continue;
+      }
+      if (isProtected(next)) break;
+      const nextWords = next.split(/\s+/).filter(Boolean).length;
+      const curSentences = countSentences(combined);
+      const nextSentences = countSentences(next);
+      // Only merge if current group is still short/staccato OR next paragraph is a tiny 1-2 sentence fragment
+      if ((combinedWords < targetWords && nextWords < 55) || (mergedCount < 4 && nextSentences <= 2 && nextWords <= 28 && curSentences < 5)) {
+        combined = `${combined} ${next}`;
+        combinedWords += nextWords;
+        mergedCount++;
+        i++;
+      } else {
+        break;
+      }
+    }
+    out.push(combined);
+  }
+
+  return out.join('\n\n');
+}
+
+/**
+ * Extracts the top repeated sentence-opening words so rewrite passes can explicitly dismantle them.
+ */
+function findTopRepeatedOpeners(text: string): Array<{ word: string; count: number }> {
+  const counts: Record<string, number> = {};
+  const sentences = text.split(/(?<=[.!?])\s+|\n{2,}/);
+  for (const s of sentences) {
+    const cleaned = s.trim().replace(/^[«"“„'*(#\s]+/, '');
+    const m = cleaned.match(/^([A-Za-zÆØÅæøå]+)/);
+    if (!m) continue;
+    const w = m[1];
+    if (w.length < 2) continue;
+    counts[w] = (counts[w] || 0) + 1;
+  }
+  return Object.entries(counts)
+    .filter(([, c]) => c >= 3)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([word, count]) => ({ word, count }));
+}
+
 export async function humanizeManuscriptIdiotProof(
   content: string,
   options: {
@@ -4187,21 +4277,44 @@ export async function humanizeManuscriptIdiotProof(
     intensity = 'deep',
     genre = 'narrative',
     modelOverride = 'auto',
-    targetMaxAi = 28,
-    maxPasses = 2,
+    targetMaxAi = 22,
+    maxPasses = 3,
     onProgress
   } = options;
 
   const initialReport = analyzeAiScore(content);
+  const origWords = content.split(/\s+/).filter(Boolean).length;
   const passLog: string[] = [
-    `Initial Forensic Scan: ${initialReport.aiProbability}% AI Risk (${initialReport.highRiskParagraphCount} high-risk paragraphs)`
+    `Initial Forensic Scan: ${initialReport.aiProbability}% AI Risk (${initialReport.highRiskParagraphCount} high-risk paragraphs, micro-staccato ${initialReport.breakdown.paragraphUniformityRisk}%)`
   ];
 
+  // Pre-merge micro-narration paragraphs in bypass/deep mode so the LLM stops copying staccato line breaks verbatim
+  const preparedInput =
+    (mode === 'bypass' || intensity === 'deep') && initialReport.breakdown.paragraphUniformityRisk >= 45
+      ? mergeMicroNarrationParagraphs(content)
+      : content;
+  if (preparedInput !== content) {
+    passLog.push(`Pre-merged consecutive micro-narration paragraphs before Pass 1 (dialogue & headings preserved).`);
+  }
+
+  const topOpeners = findTopRepeatedOpeners(preparedInput);
+  const openerNote =
+    topOpeners.length > 0
+      ? `REPEATED SENTENCE OPENERS TO BREAK: ${topOpeners.map(o => `"${o.word}" (${o.count}x)`).join(', ')}`
+      : 'Vary every sentence opener naturally.';
+
   onProgress?.(`Pass 1/${maxPasses}: Dismantling AI cadence, micro-paragraphs & opener patterns (initial ${initialReport.aiProbability}% AI risk)...`);
-  let bestContent = await humanizeManuscript(content, mode, apiKey, language, intensity, genre, modelOverride, initialReport);
+  let bestContent = await humanizeManuscript(preparedInput, mode, apiKey, language, intensity, genre, modelOverride, initialReport);
+  // Apply one safe post-pass micro-merger if the model still echoed short narration streaks
+  if (mode === 'bypass' || intensity === 'deep') {
+    const afterCheck = analyzeAiScore(bestContent);
+    if (afterCheck.breakdown.paragraphUniformityRisk >= 55) {
+      bestContent = mergeMicroNarrationParagraphs(bestContent);
+    }
+  }
   let bestReport = analyzeAiScore(bestContent);
   let passesRun = 1;
-  passLog.push(`Pass 1 Result: ${bestReport.aiProbability}% AI Risk (${bestReport.highRiskParagraphCount} high-risk paragraphs)`);
+  passLog.push(`Pass 1 Result: ${bestReport.aiProbability}% AI Risk (micro-staccato ${bestReport.breakdown.paragraphUniformityRisk}%, ${bestReport.highRiskParagraphCount} high-risk)`);
 
   let usedModelLabel =
     modelOverride && modelOverride !== 'auto' && modelOverride !== 'gemini'
@@ -4210,27 +4323,43 @@ export async function humanizeManuscriptIdiotProof(
       ? getSelectedModel()
       : getPrimaryTextModel();
 
-  if (maxPasses >= 2 && (bestReport.aiProbability > targetMaxAi || bestReport.highRiskParagraphCount >= 3)) {
+  for (let pass = 2; pass <= maxPasses; pass++) {
+    const needsAnotherPass =
+      bestReport.aiProbability > targetMaxAi ||
+      bestReport.breakdown.paragraphUniformityRisk >= 55 ||
+      bestReport.highRiskParagraphCount >= 2;
+    if (!needsAnotherPass) break;
+
     const worstParas = bestReport.paragraphRisks
-      .filter(p => p.aiProbability >= 45)
+      .filter(p => p.aiProbability >= 40)
       .sort((a, b) => b.aiProbability - a.aiProbability)
-      .slice(0, 8);
+      .slice(0, 10);
 
-    onProgress?.(`Pass 2/${maxPasses}: Surgical cleanup on ${worstParas.length} remaining flagged paragraphs (currently ${bestReport.aiProbability}% AI risk)...`);
+    const liveOpeners = findTopRepeatedOpeners(bestContent);
+    const liveOpenerStr =
+      liveOpeners.length > 0
+        ? liveOpeners.map(o => `"${o.word}" (${o.count}x)`).join(', ')
+        : openerNote;
 
-    const surgicalPrompt = `You are a forensic anti-AI editor performing PASS 2 (final verification cleanup).
-Pass 1 improved this text, but our strict third-party-calibrated detector STILL flags it at ${bestReport.aiProbability}% AI risk.
+    onProgress?.(`Pass ${pass}/${maxPasses}: Surgical deep rewrite on ${worstParas.length} flagged paragraphs (currently ${bestReport.aiProbability}% AI, micro-staccato ${bestReport.breakdown.paragraphUniformityRisk}%)...`);
 
-REMAINING DEFECTS TO ELIMINATE COMPLETELY:
+    const surgicalPrompt = `You are an elite forensic anti-AI prose editor performing PASS ${pass}/${maxPasses}.
+Previous passes improved the text, but strict third-party-calibrated detection STILL flags it at ${bestReport.aiProbability}% AI risk (Micro-Paragraph Risk: ${bestReport.breakdown.paragraphUniformityRisk}/100, Opener Repetition: ${bestReport.breakdown.openerRepetitionRisk}/100, Syntactic Symmetry: ${bestReport.breakdown.syntacticSymmetryRisk}/100).
+
+EXACT REMAINING DEFECTS TO ELIMINATE:
 ${bestReport.suggestions.map(s => `- ${s}`).join('\n')}
+- ${liveOpenerStr}
 
-SPECIFIC FLAGGED PARAGRAPHS STILL SOUNDING AI-WRITTEN:
+SPECIFIC PARAGRAPHS STILL SOUNDING AI-WRITTEN:
 ${worstParas.map(p => `- Paragraph #${p.index} (${p.aiProbability}% AI): "${p.preview}" -> WHY: ${p.reasons.join('; ')}`).join('\n')}
 
-INSTRUCTIONS:
-1. Rewrite the flagged sections and surrounding rhythm so that EVERY remaining AI tell is gone: merge any leftover 1-sentence narration streaks into fuller 3-6 sentence paragraphs, vary every repetitive sentence opener, add natural 25-35 word flowing sentences, eliminate any remaining "Ikke X, men Y" / "Not X, but Y" contrasts and em-dashes.
-2. Preserve 100% of plot events, facts, names, timestamps, dialogue meaning, and Markdown headings. Do NOT shorten the text.
-3. Output ONLY the complete revised Markdown text in ${language}.
+NON-NEGOTIABLE REWRITE RULES:
+1. DO NOT COPY THE INPUT'S PARAGRAPH BREAKS IF THEY ARE 1–2 SENTENCE NARRATION STREAKS. Keep paragraphs naturally varied (3–6 sentences for narration; keep dialogue turns separate as normal).
+2. Break repeated subject-verb openings (${liveOpenerStr}) by opening sentences with time cues, objects, subordinate clauses, verbs, or physical setting.
+3. Combine choppy short sentences into genuine, flowing 22–38 word human sentences mixed irregularly with shorter natural beats — NO predictable staccato punchlines.
+4. Remove every "Ikke X, men Y" / "Ikke X, bare Y" / "Not X, but Y" antithesis, neat rule-of-three list, and em-dash pause.
+5. Preserve 100% of plot events, facts, character names, numbers, timestamps, dialogue meaning, and Markdown headings/image tags. Keep word count within ±15% — NEVER summarize.
+6. Output ONLY the complete revised Markdown text in ${language}.
 ${getNorwegianStyleDirective(language)}
 
 TEXT TO FINALIZE:
@@ -4238,27 +4367,42 @@ TEXT TO FINALIZE:
 ${bestContent}
 """`;
 
-    const { text: pass2Raw, modelUsed } = await runHumanizerModelCall(
-      "You are an elite forensic anti-AI editor performing a surgical second pass to bring AI-detector scores below 20% while keeping authentic, publication-grade human prose.",
+    const { text: passRaw, modelUsed } = await runHumanizerModelCall(
+      "You are an elite forensic anti-AI editor performing an aggressive structural pass to push AI-detector scores below 20% while keeping publication-grade human prose.",
       surgicalPrompt,
-      { apiKey, modelOverride, temperature: 0.97, maxTokens: 16384 }
+      { apiKey, modelOverride, temperature: pass === 2 ? 0.96 : 0.99, maxTokens: 16384 }
     );
     if (modelUsed) usedModelLabel = modelUsed;
 
-    const pass2Clean = sanitizeAiBuzzwords((pass2Raw || '').replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim());
-    const origWords = content.split(/\s+/).filter(Boolean).length;
-    const pass2Words = pass2Clean.split(/\s+/).filter(Boolean).length;
+    let passClean = sanitizeAiBuzzwords((passRaw || '').replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim());
+    const passWords = passClean.split(/\s+/).filter(Boolean).length;
 
-    if (pass2Clean && pass2Words >= origWords * 0.72) {
-      const pass2Report = analyzeAiScore(pass2Clean);
-      passesRun = 2;
-      passLog.push(`Pass 2 Result: ${pass2Report.aiProbability}% AI Risk (${pass2Report.highRiskParagraphCount} high-risk paragraphs) via ${usedModelLabel}`);
-      if (pass2Report.aiProbability <= bestReport.aiProbability + 3) {
-        bestContent = pass2Clean;
-        bestReport = pass2Report;
-      } else {
-        passLog.push(`Kept Pass 1 output because it scored lower (${bestReport.aiProbability}% vs ${pass2Report.aiProbability}%).`);
+    if (passClean && passWords >= origWords * 0.72) {
+      // Ensure micro-narration paragraphs don't creep back up
+      if (mode === 'bypass' || intensity === 'deep') {
+        const preMergeCheck = analyzeAiScore(passClean);
+        if (preMergeCheck.breakdown.paragraphUniformityRisk >= 55) {
+          passClean = mergeMicroNarrationParagraphs(passClean);
+        }
       }
+      const passReport = analyzeAiScore(passClean);
+      passesRun = pass;
+      passLog.push(
+        `Pass ${pass} Result: ${passReport.aiProbability}% AI Risk (micro-staccato ${passReport.breakdown.paragraphUniformityRisk}%, ${passReport.highRiskParagraphCount} high-risk) via ${usedModelLabel}`
+      );
+      if (
+        passReport.aiProbability < bestReport.aiProbability ||
+        (passReport.aiProbability === bestReport.aiProbability &&
+          passReport.breakdown.paragraphUniformityRisk < bestReport.breakdown.paragraphUniformityRisk)
+      ) {
+        bestContent = passClean;
+        bestReport = passReport;
+      } else {
+        passLog.push(`Kept Pass ${pass - 1} best score (${bestReport.aiProbability}% vs ${passReport.aiProbability}%).`);
+      }
+    } else {
+      passLog.push(`Pass ${pass} skipped (output too short: ${passWords} vs ${origWords} words).`);
+      break;
     }
   }
 
