@@ -637,28 +637,34 @@ export function HumanizerStudio({
             </p>
           </div>
 
-          <div className="flex flex-col items-center sm:items-end justify-center bg-white/10 backdrop-blur-md p-4 rounded-2xl border border-white/15 shrink-0 text-center sm:text-right w-full sm:w-auto gap-1">
+          <div className="flex flex-col items-center sm:items-end justify-center bg-white/10 backdrop-blur-md p-4 rounded-2xl border border-white/15 shrink-0 text-center sm:text-right w-full sm:w-auto gap-1.5">
             <div className="text-[10px] text-zinc-300 uppercase tracking-wider font-bold">
-              {editorialAudit ? 'Editorial Readiness' : 'Prose Naturalness'}
+              Publish-Readiness Status
             </div>
-            <div className={`text-3xl font-black ${
-              (editorialAudit ? editorialAudit.readinessScore : originalNaturalness) >= 75 ? 'text-emerald-400' :
-              (editorialAudit ? editorialAudit.readinessScore : originalNaturalness) >= 55 ? 'text-amber-400' : 'text-red-400'
+            <div className={`text-2xl font-black ${
+              hygieneReport.errorCount > 0 || deepArtifacts.length > 0
+                ? 'text-red-400'
+                : 'text-emerald-400'
             }`}>
-              {editorialAudit ? editorialAudit.readinessScore : originalNaturalness}/100
+              {hygieneReport.errorCount + deepArtifacts.length > 0
+                ? `${hygieneReport.errorCount + deepArtifacts.length} Blocker${hygieneReport.errorCount + deepArtifacts.length > 1 ? 's' : ''}`
+                : 'Publish-Ready'}
             </div>
             <div className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
-              hygieneReport.errorCount > 0
+              hygieneReport.errorCount > 0 || deepArtifacts.length > 0
                 ? 'bg-red-500/25 text-red-200 border border-red-400/30'
                 : hygieneReport.warningCount > 0
                 ? 'bg-amber-500/25 text-amber-200 border border-amber-400/30'
                 : 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/30'
             }`}>
-              {hygieneReport.errorCount > 0
-                ? `${hygieneReport.errorCount} QA Blocker${hygieneReport.errorCount > 1 ? 's' : ''} Found`
+              {hygieneReport.errorCount + deepArtifacts.length > 0
+                ? 'Fix Blockers Before Export'
                 : hygieneReport.warningCount > 0
-                ? `${hygieneReport.warningCount} Craft Suggestion${hygieneReport.warningCount > 1 ? 's' : ''}`
-                : 'Manuscript Hygiene Clean'}
+                ? `0 Blockers · ${hygieneReport.warningCount} Optional Craft Note${hygieneReport.warningCount > 1 ? 's' : ''}`
+                : '0 Blockers · Clean Manuscript'}
+            </div>
+            <div className="text-[10px] text-zinc-400 font-medium">
+              {sourceTextToAnalyze.split(/\s+/).filter(Boolean).length.toLocaleString()} words scanned
             </div>
           </div>
         </div>
@@ -1213,43 +1219,19 @@ export function HumanizerStudio({
             )}
           </div>
 
-          {/* Senior Editorial Craft Audit Result Card (with Interactive Brief Checkboxes!) */}
+          {/* Senior Editorial Craft Notes Card (Concrete Actionable Brief — No Arbitrary /100 Grades) */}
           {editorialAudit && (
             <div className="bg-slate-950 text-white rounded-2xl border border-slate-800 p-6 shadow-md space-y-5">
               <div className="flex items-center justify-between gap-4 border-b border-slate-800 pb-3">
                 <div>
                   <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
-                    Senior Editorial Craft Audit ({editorialAudit.modelUsed})
+                    Senior Editorial Craft Review ({editorialAudit.modelUsed})
                   </div>
                   <h3 className="text-base font-extrabold text-white mt-0.5">{editorialAudit.verdict}</h3>
                 </div>
-                <div className={`text-2xl font-black px-4 py-1.5 rounded-xl shrink-0 ${
-                  editorialAudit.readinessScore >= 80 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' :
-                  editorialAudit.readinessScore >= 60 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' :
-                  'bg-red-500/20 text-red-300 border border-red-500/30'
-                }`}>
-                  {editorialAudit.readinessScore}/100
-                </div>
-              </div>
-
-              {/* 5 Editorial Craft Dimensions */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                {[
-                  { label: 'Show vs. Tell', val: editorialAudit.dimensions.showVsTell },
-                  { label: 'Dialogue', val: editorialAudit.dimensions.dialogueNaturalness },
-                  { label: 'Freshness', val: editorialAudit.dimensions.proseFreshness },
-                  { label: 'Pacing & Hooks', val: editorialAudit.dimensions.pacingAndHooks },
-                  { label: 'Hygiene', val: editorialAudit.dimensions.hygieneAndClarity }
-                ].map((d, idx) => (
-                  <div key={idx} className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 text-center">
-                    <div className="text-[10px] text-slate-400 font-semibold">{d.label}</div>
-                    <div className={`text-lg font-black mt-0.5 ${
-                      d.val >= 80 ? 'text-emerald-400' : d.val >= 60 ? 'text-amber-400' : 'text-red-400'
-                    }`}>
-                      {d.val}
-                    </div>
-                  </div>
-                ))}
+                <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                  {editorialAudit.actionableFixes.length} Editorial Note{editorialAudit.actionableFixes.length !== 1 ? 's' : ''}
+                </span>
               </div>
 
               {editorialAudit.strengths.length > 0 && (
