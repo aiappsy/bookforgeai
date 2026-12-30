@@ -4260,7 +4260,7 @@ ${content}
     apiKey,
     modelOverride,
     temperature: 0.1,
-    maxTokens: 1500,
+    maxTokens: 3000,
     jsonMode: true
   });
 
@@ -4325,7 +4325,7 @@ ${sample}
     apiKey,
     modelOverride,
     temperature: 0.25,
-    maxTokens: 1800,
+    maxTokens: 4096,
     jsonMode: true
   });
 
@@ -4334,16 +4334,27 @@ ${sample}
     const parsed = JSON.parse(cleaned);
     const clamp = (v: any, fb = 72) => Math.min(100, Math.max(0, Math.round(Number(v) || fb)));
     const dims = parsed.dimensions || {};
+    const dimensions = {
+      showVsTell: clamp(dims.showVsTell, 70),
+      dialogueNaturalness: clamp(dims.dialogueNaturalness, 72),
+      proseFreshness: clamp(dims.proseFreshness, 70),
+      pacingAndHooks: clamp(dims.pacingAndHooks, 74),
+      hygieneAndClarity: clamp(dims.hygieneAndClarity, 80)
+    };
+    const dimAvg = Math.round(
+      (dimensions.showVsTell +
+        dimensions.dialogueNaturalness +
+        dimensions.proseFreshness +
+        dimensions.pacingAndHooks +
+        dimensions.hygieneAndClarity) / 5
+    );
+    const rawScore = clamp(parsed.readinessScore, dimAvg);
+    // Keep overall readiness aligned with the 5 craft dimensions (avoid jarring mismatch)
+    const readinessScore = Math.abs(rawScore - dimAvg) > 15 ? Math.round((rawScore + dimAvg) / 2) : rawScore;
     return {
-      readinessScore: clamp(parsed.readinessScore, 72),
+      readinessScore,
       verdict: String(parsed.verdict || 'Editorial review complete.'),
-      dimensions: {
-        showVsTell: clamp(dims.showVsTell, 70),
-        dialogueNaturalness: clamp(dims.dialogueNaturalness, 72),
-        proseFreshness: clamp(dims.proseFreshness, 70),
-        pacingAndHooks: clamp(dims.pacingAndHooks, 74),
-        hygieneAndClarity: clamp(dims.hygieneAndClarity, 80)
-      },
+      dimensions,
       strengths: Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : [],
       actionableFixes: Array.isArray(parsed.actionableFixes) ? parsed.actionableFixes.map(String) : [],
       flaggedPassages: Array.isArray(parsed.flaggedPassages) ? parsed.flaggedPassages.map(String) : [],
