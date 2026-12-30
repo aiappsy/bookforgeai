@@ -947,9 +947,9 @@ function ChapterView({
             <button
               onClick={onHumanize}
               className="flex-1 sm:flex-none justify-center items-center gap-1.5 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-2xs cursor-pointer"
-              title="Humanize prose, fix sentence rhythm burstiness, and remove AI buzzwords"
+              title="Polish prose, tighten dialogue, and clean manuscript issues"
             >
-              <Wand2 className="w-3.5 h-3.5 text-emerald-600" /> Humanize
+              <Wand2 className="w-3.5 h-3.5 text-emerald-600" /> Editorial Polish
             </button>
           )}
           <button
@@ -6565,14 +6565,14 @@ export default function App() {
             <button
               onClick={() => { setViewMode('humanizer'); setMobileMenuOpen(false); }}
               disabled={!projectId}
-              title={sidebarCollapsed ? "Anti-AI Humanizer Studio" : undefined}
+              title={sidebarCollapsed ? "Editorial Polish Studio" : undefined}
               className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-2'} rounded-lg text-sm font-medium transition-colors ${
                 viewMode === 'humanizer' ? 'bg-emerald-50 text-emerald-800 font-bold' : 
                 !projectId ? 'opacity-50 cursor-not-allowed text-zinc-400' : 'text-zinc-700 hover:bg-emerald-50/60'
               }`}
             >
               <Wand2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              {!sidebarCollapsed && <span>Anti-AI Humanizer Studio</span>}
+              {!sidebarCollapsed && <span>Editorial Polish Studio</span>}
             </button>
             <button
               onClick={() => { setViewMode('audiobook'); setMobileMenuOpen(false); }}
@@ -6813,7 +6813,7 @@ export default function App() {
               {viewMode === 'chapter' && (chapters.find(c => c.id === activeChapterId)?.title || 'Chapter View')}
               {viewMode === 'assets' && 'Assets & Export'}
               {viewMode === 'marketing' && 'Marketing & PR Studio'}
-              {viewMode === 'humanizer' && 'Anti-AI Humanizer Studio'}
+              {viewMode === 'humanizer' && 'Editorial Polish Studio'}
             </h2>
           </div>
 
@@ -6897,10 +6897,10 @@ export default function App() {
                       ? 'bg-emerald-600 text-white'
                       : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200/80'
                   }`}
-                  title="Detect AI phrase markers & humanize manuscript"
+                  title="Editorial cleanup, manuscript QA & line polish"
                 >
                   <Wand2 className="w-3.5 h-3.5 text-emerald-600" />
-                  <span className="hidden md:inline">AI Humanizer</span>
+                  <span className="hidden md:inline">Editorial Polish</span>
                 </button>
                 <button
                   onClick={() => setViewMode('marketing')}
@@ -7900,20 +7900,20 @@ export default function App() {
                     const newRev: ChapterRevision = {
                       id: generateId(),
                       timestamp: Date.now(),
-                      label: 'Anti-AI Humanizer Pass',
+                      label: 'Editorial Polish Pass',
                       content: newContent,
                       wordCount: newContent.trim().split(/\s+/).filter(Boolean).length
                     };
                     return { ...c, content: newContent, revisions: [...existingRevs, newRev] };
                   }));
-                  pushHistorySnapshot('Humanized chapter prose');
+                  pushHistorySnapshot('Editorial polish on chapter');
                 }}
                 onUpdateAllChaptersContent={(updatedList) => {
                   setChapters(prev => prev.map(c => {
                     const found = updatedList.find(u => u.id === c.id);
                     return found ? { ...c, content: found.content } : c;
                   }));
-                  pushHistorySnapshot('Humanized entire manuscript');
+                  pushHistorySnapshot('Editorial polish across story chapters');
                 }}
               />
             )}

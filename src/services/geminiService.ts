@@ -3423,6 +3423,45 @@ export interface DeepNeuralAuditResult {
   modelUsed: string;
 }
 
+export interface ManuscriptHygieneIssue {
+  id: string;
+  severity: 'error' | 'warning' | 'info';
+  category: 'meta_note' | 'cutoff_sentence' | 'metadata_leak' | 'double_word' | 'antithesis_cliche';
+  title: string;
+  detail: string;
+  snippet: string;
+  paragraphIndex: number;
+}
+
+export interface ManuscriptHygieneReport {
+  isFrontOrBackMatter: boolean;
+  frontBackMatterReason?: string;
+  issues: ManuscriptHygieneIssue[];
+  errorCount: number;
+  warningCount: number;
+  readinessScore: number; // 0-100
+}
+
+export interface EditorialCraftDimensions {
+  showVsTell: number;          // 0-100 (higher = better)
+  dialogueNaturalness: number; // 0-100
+  proseFreshness: number;      // 0-100
+  pacingAndHooks: number;      // 0-100
+  hygieneAndClarity: number;   // 0-100
+}
+
+export interface EditorialCraftAuditResult {
+  readinessScore: number; // 0-100 overall publication readiness
+  verdict: string;
+  dimensions: EditorialCraftDimensions;
+  strengths: string[];
+  actionableFixes: string[];   // Concrete editorial directives that can be checked & fed directly into the rewrite pass
+  flaggedPassages: string[];   // Specific quoted snippets & why they should be tightened
+  modelUsed: string;
+}
+
+export type EditorialStrategyMode = 'editorial_cleanup' | 'dialogue' | 'natural' | 'authorial' | 'bypass';
+
 export interface IdiotProofHumanizeResult {
   content: string;
   passesRun: number;
@@ -3881,6 +3920,238 @@ async function runHumanizerModelCall(
   }
 }
 
+/**
+ * Detects whether a chapter is Front Matter or Back Matter (Title Page, Copyright/ISBN,
+ * Dedication, Table of Contents, Author Bio, Newsletter CTA, etc.) so editorial passes
+ * never accidentally rewrite legal metadata or bios into fiction prose.
+ */
+export function isFrontOrBackMatterChapter(title: string, content: string): { isMeta: boolean; reason?: string } {
+  const t = (title || '').trim().toLowerCase();
+  const c = (content || '').trim();
+  const cLow = c.toLowerCase();
+  const words = c.split(/\s+/).filter(Boolean).length;
+
+  // Explicit front/back matter title patterns
+  if (
+    /^(copyright|title page|dedication|acknowledg(e)?ments|table of contents|contents|about the author|don'?t miss out|also by|other books|colophon|imprint|front matter|back matter|forord|kolofon|om forfatteren)/i.test(t)
+  ) {
+    return { isMeta: true, reason: `Section title "${title}" matches front/back matter` };
+  }
+
+  // Strong copyright / ISBN / publication metadata signals in short sections
+  const copyrightSignals = [
+    /\bisbn[\s:-]*\d[\d-]{8,}/i,
+    /copyright\s*©|©\s*\d{4}/i,
+    /this is a work of fiction\.\s*similarities/i,
+    /all rights reserved/i,
+    /first edition\./i,
+    /published by\s+.+,\s*\d{4}/i
+  ];
+  const matchedSignals = copyrightSignals.filter(rx => rx.test(c));
+  if (matchedSignals.length >= 2 && words < 450) {
+    return { isMeta: true, reason: 'Contains copyright, ISBN, or publication metadata' };
+  }
+
+  // Newsletter / mailing list back matter
+  if (words < 250 && (cLow.includes('books2read.com') || (cLow.includes('sign up to receive emails') && cLow.includes('new book')))) {
+    return { isMeta: true, reason: 'Contains reader mailing list / back-matter link' };
+  }
+
+  return { isMeta: false };
+}
+
+/**
+ * Instant, zero-cost Pre-Flight Manuscript Hygiene & QA Scanner.
+ * Catches real publishing defects: stray draft/AI meta-commentary, cut-off sentences,
+ * repeated double words, metadata leaks, and heavy "X, not Y" antithesis streaks.
+ */
+export function runManuscriptHygieneScan(title: string, content: string): ManuscriptHygieneReport {
+  const metaCheck = isFrontOrBackMatterChapter(title, content);
+  const issues: ManuscriptHygieneIssue[] = [];
+  const paragraphs = (content || '').split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+
+  const metaNotePatterns: RegExp[] = [
+    /\bthis continues the narrative by\b/i,
+    /\bincorporating the .+ storyline from the source material\b/i,
+    /\bmaintaining the .+-style focus on\b/i,
+    /\bthe chapter explores the moral complexity\b/i,
+    /\bhere is the revised (chapter|section|text)\b/i,
+    /\bas an ai( language model)?\b/i,
+    /\b\[(?:todo|insert|note to self|tbd|placeholder)[^\]]*\]/i,
+    /\bnote:\s*(this chapter|i have|we have|revised to)\b/i
+  ];
+
+  paragraphs.forEach((p, idx) => {
+    const pNum = idx + 1;
+    // Skip markdown headings & horizontal rules
+    if (/^(#{1,6}\s|---|===|\* \* \*|!\[)/.test(p)) return;
+
+    // 1. Stray draft / AI meta-commentary notes
+    for (const rx of metaNotePatterns) {
+      if (rx.test(p)) {
+        issues.push({
+          id: `meta-${pNum}`,
+          severity: 'error',
+          category: 'meta_note',
+          title: 'Stray draft or AI meta-commentary note',
+          detail: 'This paragraph looks like an author/LLM outline note left inside the manuscript and should be removed before publishing.',
+          snippet: p.slice(0, 180) + (p.length > 180 ? '…' : ''),
+          paragraphIndex: pNum
+        });
+        break;
+      }
+    }
+
+    // 2. Cut-off / truncated sentence at end of paragraph (ignore short titles/lines < 6 words or protected metadata)
+    const wordCount = p.split(/\s+/).filter(Boolean).length;
+    if (!metaCheck.isMeta && wordCount >= 8) {
+      const stripped = p.replace(/[\*_`]+$/g, '').trim();
+      if (stripped && !/[.!?…"”»'’)\]:—–-]$/.test(stripped)) {
+        issues.push({
+          id: `cutoff-${pNum}`,
+          severity: 'error',
+          category: 'cutoff_sentence',
+          title: pNum === paragraphs.length ? 'Cut-off chapter ending (missing punctuation)' : 'Truncated sentence (missing end punctuation)',
+          detail: 'This paragraph ends abruptly without terminal punctuation — check if words were cut off.',
+          snippet: '…' + stripped.slice(-140),
+          paragraphIndex: pNum
+        });
+      }
+    }
+
+    // 3. Accidental doubled words ("the the", "and and", etc.)
+    const dblMatch = p.match(/\b([A-Za-zÆØÅæøå]{2,})\s+\1\b/i);
+    if (dblMatch && !['had', 'that', 'is'].includes(dblMatch[1].toLowerCase())) {
+      issues.push({
+        id: `dbl-${pNum}`,
+        severity: 'warning',
+        category: 'double_word',
+        title: `Repeated word: "${dblMatch[0]}"`,
+        detail: 'Likely an accidental duplicate word typo.',
+        snippet: p.slice(0, 160) + (p.length > 160 ? '…' : ''),
+        paragraphIndex: pNum
+      });
+    }
+  });
+
+  // 4. Heavy "X, not Y" / "more X than Y" antithesis streak check
+  const antithesisMatches = (content || '').match(/\b(not\s+[a-z]+\s*,\s*but\s+[a-z]+|[a-z]+\s*,\s*not\s+[a-z]+|more\s+like\s+[a-z]+\s+than\s+[a-z]+|ikke\s+[a-zæøå]+\s*,\s*men\s+[a-zæøå]+)\b/gi) || [];
+  if (!metaCheck.isMeta && antithesisMatches.length >= 4) {
+    issues.push({
+      id: 'antithesis-cluster',
+      severity: 'warning',
+      category: 'antithesis_cliche',
+      title: `Heavy "X, not Y" contrast pattern (${antithesisMatches.length}x)`,
+      detail: 'Overusing symmetrical contrasts makes prose feel repetitive. An Editorial Cleanup pass can vary these naturally.',
+      snippet: antithesisMatches.slice(0, 5).map(m => `"${m}"`).join(' · '),
+      paragraphIndex: 0
+    });
+  }
+
+  const errorCount = issues.filter(i => i.severity === 'error').length;
+  const warningCount = issues.filter(i => i.severity === 'warning').length;
+  const readinessScore = Math.max(20, Math.min(100, 100 - errorCount * 18 - warningCount * 6));
+
+  return {
+    isFrontOrBackMatter: metaCheck.isMeta,
+    frontBackMatterReason: metaCheck.reason,
+    issues,
+    errorCount,
+    warningCount,
+    readinessScore
+  };
+}
+
+/**
+ * Senior Publishing House Editorial Craft & Line-Edit Audit.
+ * Replaces adversarial "94% AI" shaming with constructive, actionable editorial notes
+ * that can be checked/unchecked and fed directly into the surgical rewrite pass.
+ */
+export async function runEditorialCraftAudit(
+  text: string,
+  language: string = 'English',
+  genre: string = 'narrative',
+  apiKey?: string,
+  modelOverride: string = 'auto'
+): Promise<EditorialCraftAuditResult> {
+  const trimmed = text.trim();
+  const sample =
+    trimmed.length > 16000
+      ? trimmed.slice(0, 6000) + '\n\n[...]\n\n' + trimmed.slice(Math.floor(trimmed.length / 2) - 2500, Math.floor(trimmed.length / 2) + 2500) + '\n\n[...]\n\n' + trimmed.slice(-5000)
+      : trimmed;
+
+  const systemInstruction = `You are a senior developmental & line editor at a top commercial publishing house (Penguin Random House / Cappelen Damm caliber).
+Your job is to give the author honest, constructive, specific editorial feedback to make this chapter read like a gripping, publication-ready book — NOT to shame them with an "AI detector" score.
+Evaluate 5 craft dimensions (0–100, where 85+ is publication-ready, 65–84 needs light line polish, <65 needs deeper editing):
+1. showVsTell: Does the narrator trust the reader, or over-explain psychological/PR subtext right after dialogue and actions?
+2. dialogueNaturalness: Does dialogue sound spoken, distinct, and human (interruptions, subtext, fragments), or overly formal/essayistic?
+3. proseFreshness: Is imagery concrete and specific, or weighed down by stock thriller clichés, repeated openers, and "X, not Y" / "Ikke X, men Y" antitheses?
+4. pacingAndHooks: Are openings grounded in action and endings sharp, or do chapters end on generic thematic wrap-up summaries ("Tomorrow would bring fresh challenges...")?
+5. hygieneAndClarity: Is the text free of stray outline notes, cut-off sentences, awkward transitions, or typos?
+
+Respond ONLY in valid JSON with keys:
+- readinessScore (0-100 integer)
+- verdict (1 concise sentence summarizing the chapter's editorial state)
+- dimensions ({ showVsTell, dialogueNaturalness, proseFreshness, pacingAndHooks, hygieneAndClarity }, each 0-100 integer)
+- strengths (array of 2-3 things working well in this chapter)
+- actionableFixes (array of 3-6 specific, concrete editorial directives an editor can execute on this chapter)
+- flaggedPassages (array of 2-4 specific quoted snippets from the text & brief editorial advice on how to tighten each)`;
+
+  const userPrompt = `LANGUAGE: ${language}
+GENRE: ${genre}
+
+PERFORM A SENIOR EDITORIAL CRAFT AUDIT ON THIS CHAPTER:
+"""
+${sample}
+"""`;
+
+  const { text: raw, modelUsed } = await runHumanizerModelCall(systemInstruction, userPrompt, {
+    apiKey,
+    modelOverride,
+    temperature: 0.25,
+    maxTokens: 1800,
+    jsonMode: true
+  });
+
+  try {
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const parsed = JSON.parse(cleaned);
+    const clamp = (v: any, fb = 72) => Math.min(100, Math.max(0, Math.round(Number(v) || fb)));
+    const dims = parsed.dimensions || {};
+    return {
+      readinessScore: clamp(parsed.readinessScore, 72),
+      verdict: String(parsed.verdict || 'Editorial review complete.'),
+      dimensions: {
+        showVsTell: clamp(dims.showVsTell, 70),
+        dialogueNaturalness: clamp(dims.dialogueNaturalness, 72),
+        proseFreshness: clamp(dims.proseFreshness, 70),
+        pacingAndHooks: clamp(dims.pacingAndHooks, 74),
+        hygieneAndClarity: clamp(dims.hygieneAndClarity, 80)
+      },
+      strengths: Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : [],
+      actionableFixes: Array.isArray(parsed.actionableFixes) ? parsed.actionableFixes.map(String) : [],
+      flaggedPassages: Array.isArray(parsed.flaggedPassages) ? parsed.flaggedPassages.map(String) : [],
+      modelUsed
+    };
+  } catch {
+    return {
+      readinessScore: 72,
+      verdict: 'Editorial review completed (structured parse fallback).',
+      dimensions: {
+        showVsTell: 70,
+        dialogueNaturalness: 72,
+        proseFreshness: 70,
+        pacingAndHooks: 74,
+        hygieneAndClarity: 78
+      },
+      strengths: [],
+      actionableFixes: [raw.slice(0, 260)],
+      flaggedPassages: [],
+      modelUsed
+    };
+  }
+}
+
 export async function runDeepNeuralAiAudit(
   text: string,
   language: string = 'English',
@@ -4061,13 +4332,14 @@ export function sanitizeAiBuzzwords(text: string): string {
 
 export async function humanizeManuscript(
   content: string,
-  mode: 'bypass' | 'natural' | 'authorial' = 'bypass',
+  mode: EditorialStrategyMode = 'editorial_cleanup',
   apiKey?: string,
   language: string = 'English',
   intensity: 'light' | 'moderate' | 'deep' = 'moderate',
   genre: 'narrative' | 'business' | 'memoir' | 'academic' | 'general' | 'sales_copy' | 'white_paper' | 'web_copy' | 'children_stories' = 'general',
   modelOverride: string = 'auto',
-  forensicDiagnosis?: AiScoreReport
+  forensicDiagnosis?: AiScoreReport,
+  editorialBrief?: string[]
 ): Promise<string> {
   const diag = forensicDiagnosis || analyzeAiScore(content);
 
@@ -4075,80 +4347,86 @@ export async function humanizeManuscript(
   let strategyInstructions = "";
 
   const genreGuideline: Record<string, string> = {
-    narrative: "GENRE FOCUS: Fiction & Creative Narrative. Write like a seasoned human novelist — organic, uneven paragraphs, grounded everyday phrasing, lived-in dialogue, zero LLM thriller staccato.",
+    narrative: "GENRE FOCUS: Fiction & Commercial Thriller. Write like a seasoned human novelist — tight pacing, grounded concrete details, lived-in dialogue, subtext left unspoken.",
     children_stories: "GENRE FOCUS: Children's Stories & Picture Books. Warm, playful read-aloud cadence, natural human storytelling, and preserve [Illustration: ...] / !(placeholder:...) tags intact.",
-    business: "GENRE FOCUS: Thought Leadership & Non-Fiction. Direct, experienced human executive voice with concrete examples and zero corporate AI waffle.",
+    business: "GENRE FOCUS: Thought Leadership & Non-Fiction. Direct, experienced human executive voice with concrete examples and zero corporate waffle.",
     memoir: "GENRE FOCUS: Memoir & Personal Narrative. Intimate, imperfect, reflective human voice with real sensory texture.",
     academic: "GENRE FOCUS: Academic & Analytical. Clear, sharp, unpretentious scholarly prose without robotic transitions.",
-    sales_copy: "GENRE FOCUS: Direct-Response Sales Copy. Conversational, punchy human persuasion without templated AI hype.",
+    sales_copy: "GENRE FOCUS: Direct-Response Sales Copy. Conversational, punchy human persuasion without templated hype.",
     white_paper: "GENRE FOCUS: White Paper & Industry Report. Crisp analytical prose with varied paragraph depth and zero filler buzzwords.",
-    web_copy: "GENRE FOCUS: Web Copy & Landing Pages. Human, direct, scannable copy that sounds written by a sharp founder, not a bot.",
+    web_copy: "GENRE FOCUS: Web Copy & Landing Pages. Human, direct, scannable copy that sounds written by a sharp founder.",
     general: "GENRE FOCUS: General Trade & Non-Fiction. Natural, authentic human readability and organic flow."
   };
 
   const intensityGuideline = {
-    light: "TRANSFORMATION INTENSITY: LIGHT / PRECISION POLISH. Fix flagged AI patterns, opener repetitions, and clichés while keeping ~80% of the author's original phrasing.",
-    moderate: "TRANSFORMATION INTENSITY: BALANCED STRUCTURAL REFRESH. Thoroughly recast robotic sentences, merge choppy micro-paragraphs, break symmetrical patterns, and restore authentic human cadence.",
-    deep: "TRANSFORMATION INTENSITY: DEEP ANTI-DETECTOR OVERHAUL. Completely reconstruct sentence syntax, paragraph architecture, and rhythm from the ground up while preserving 100% of plot facts, names, dates, and dialogue meaning."
+    light: "EDITING INTENSITY: LIGHT COPY-EDIT. Fix awkward phrasing, clichés, stray notes, and punctuation issues while preserving ~85% of the author's original sentences.",
+    moderate: "EDITING INTENSITY: BALANCED LINE EDIT. Tighten narrator over-explaining, sharpen dialogue, vary sentence rhythm, and smooth stiff transitions while keeping the author's voice.",
+    deep: "EDITING INTENSITY: DEEP EDITORIAL REWRITE. Confidently cut redundant commentary, rebuild flat/cliché beats into vivid concrete prose, punch up dialogue, and sharpen openings & chapter endings while preserving 100% of plot events, facts, and character arcs."
   }[intensity] || "";
 
-  const antiFingerprintRules = `ANTI-AI FINGERPRINT ENGINEERING (MANDATORY — THIS IS WHAT THIRD-PARTY DETECTORS ACTUALLY CATCH):
-1. KILL MICRO-PARAGRAPH STACCATO: LLMs love stacking 1-2 sentence dramatic paragraphs and 3-word mic-drop endings. DO NOT DO THAT. Merge consecutive short narration lines into organic, uneven human paragraphs (mix 4-6 sentence paragraphs with occasional 2-3 sentence beats; keep dialogue turns separate as normal).
-2. DESTROY SYMMETRICAL CONTRASTS & TRIADS: Eliminate "Not X, but Y" / "Ikke X, men Y" / "Ikke bare X, men også Y" patterns and neat rule-of-three lists ("A, B og C"). Replace them with asymmetrical, natural human phrasing.
-3. BREAK SUBJECT-VERB OPENER MONOTONY: Never start two consecutive narration sentences with the same word or pronoun ("Han...", "Hun...", "Det...", "He...", "She...", "The..."). Open naturally with time markers, physical objects, locations, subordinate clauses, or actions.
-4. NATURAL LONG + UNEVEN SENTENCES: Include genuine 24–40 word flowing human sentences (with natural clauses, asides, or commas) alongside irregular 8–17 word sentences — do NOT alternate a predictable "medium → 3-word punchline → medium" pattern.
-5. ELIMINATE EM-DASH & COLON SPAM: Avoid heavy em-dashes (—) and dramatic colons; use commas, periods, and natural conjunctions instead.
-6. HUMAN IMPERFECTION & IDIOMATIC PHRASING: Prefer plain, grounded, slightly colloquial native phrasing over overly polished, clinical, or translated-sounding prose. Never add meta-commentary or explanations.`;
+  const editorialCraftRules = `PUBLICATION-GRADE EDITORIAL CRAFT RULES (MANDATORY):
+1. SHOW, DON'T OVER-EXPLAIN: Cut redundant analytical commentary that explains the obvious psychological or strategic subtext right after a line of dialogue or action. Trust the reader.
+2. NATURAL, SPOKEN DIALOGUE: Make characters sound like real people — use contractions, interruptions, indirectness, and varied speech rhythms instead of polished essay-like thesis statements.
+3. ELIMINATE CLICHÉS & SYMMETRICAL CRUTCHES: Replace stock similes, "Not X, but Y" / "Ikke X, men Y" / "more X than Y" antitheses, and neat rule-of-three lists with concrete, specific, grounded phrasing.
+4. ORGANIC PARAGRAPH & SENTENCE RHYTHM: Mix natural flowing sentences with crisp beats; avoid stacking repetitive 1-2 sentence narration streaks or starting consecutive sentences with the same pronoun/opener ("He...", "She...", "The...", "Han...", "Hun...").
+5. SHARP CHAPTER ENDINGS & CLEAN HYGIENE: Replace generic wrap-up summaries ("Tomorrow would bring fresh challenges...") with a concrete action, image, or line of dialogue. Remove any stray draft/AI outline meta-notes and fix any cut-off sentences cleanly.
+6. PRESERVE AUTHOR VOICE & MEANING: Never flatten the author's personality or alter plot events, character names, dates, numbers, or Markdown headings.`;
 
-  const liveDefectBrief = `FORENSIC DEFECTS DETECTED IN THIS SPECIFIC TEXT (FIX ALL OF THESE):
-- Overall Forensic AI Risk: ${diag.aiProbability}%
-- Paragraph Micro-Staccato Risk: ${diag.breakdown.paragraphUniformityRisk}/100
-- Sentence Rhythm Risk: ${diag.breakdown.rhythmRisk}/100
-- Opener Repetition Risk: ${diag.breakdown.openerRepetitionRisk}/100
-- Syntactic Symmetry Risk: ${diag.breakdown.syntacticSymmetryRisk}/100
-- Flagged Clichés: ${diag.flaggedBuzzwords.length > 0 ? diag.flaggedBuzzwords.slice(0, 8).map(b => `"${b.word}" (${b.count}x)`).join(', ') : 'None'}
-- Priority Fixes: ${diag.suggestions.join(' | ')}`;
+  const customBriefBlock =
+    editorialBrief && editorialBrief.length > 0
+      ? `\nAUTHOR-APPROVED EDITORIAL BRIEF (EXECUTE EVERY ITEM BELOW):\n${editorialBrief.map((item, i) => `${i + 1}. ${item}`).join('\n')}\n`
+      : '';
 
-  if (mode === 'natural') {
-    systemPersona = "You are a senior human book editor who rewrites stiff, AI-generated drafts into authentic, lived-in human prose that passes every third-party AI detector effortlessly.";
-    strategyInstructions = `MODE: NATURAL HUMAN VOICE (ANTI-AI REWRITE)
-- Sound like an experienced human author writing at their desk — relaxed, specific, unforced, asymmetrical.
-- Strip all robotic transitions, translationese, and over-dramatic LLM pacing.`;
+  const liveDefectBrief = `AUTOMATIC CRAFT SIGNALS DETECTED IN THIS TEXT:
+- Sentence Rhythm Variance: ${diag.burstinessScore}/100 | Lexical Diversity: ${diag.perplexityScore}/100
+- Flagged Clichés / Crutches: ${diag.flaggedBuzzwords.length > 0 ? diag.flaggedBuzzwords.slice(0, 8).map(b => `"${b.word}" (${b.count}x)`).join(', ') : 'None'}
+- Notes: ${diag.suggestions.join(' | ')}`;
+
+  if (mode === 'dialogue') {
+    systemPersona = "You are a master fiction dialogue editor specializing in sharp, naturalistic, character-distinct spoken dialogue.";
+    strategyInstructions = `MODE: DIALOGUE PUNCH-UP & SUBTEXT
+- Focus primarily on spoken dialogue, dialogue tags, and beats immediately around speech.
+- Strip essayistic/formal speech, add natural cadence, interruptions, and unspoken subtext, and keep each character's voice distinct.
+- Leave surrounding narration mostly intact unless it over-explains what a character just said.`;
+  } else if (mode === 'natural') {
+    systemPersona = "You are a senior book line editor who transforms stiff, uneven drafts into relaxed, natural, effortless human prose.";
+    strategyInstructions = `MODE: NATURAL VOICE & FLOW
+- Smooth awkward transitions, break repetitive sentence openers, and restore a relaxed, lived-in human rhythm while keeping the author's exact voice.`;
   } else if (mode === 'authorial') {
-    systemPersona = "You are a veteran literary editor at a prestigious Scandinavian/international publishing house. You transform synthetic AI drafts into unmistakable, deeply human literary prose.";
-    strategyInstructions = `MODE: AUTHORIAL LITERARY VOICE (ANTI-AI REWRITE)
-- Elevate flat synthetic phrasing into tactile, specific, deeply human prose with natural paragraph breadth and zero AI clichés or staccato tricks.`;
+    systemPersona = "You are a veteran literary editor at a top Scandinavian/international publishing house. You elevate commercial drafts into vivid, publication-grade literary prose.";
+    strategyInstructions = `MODE: LITERARY & AUTHORIAL POLISH
+- Sharpen sensory imagery, replace generic stock props/similes with specific grounded details, and elevate prose precision without sounding pretentious.`;
   } else {
-    systemPersona = "You are a forensic anti-AI prose specialist. You rewrite AI-generated manuscripts so thoroughly at the structural, syntactic, and lexical level that GPTZero, Originality.ai, ZeroGPT, and Copyleaks classify them as genuinely human-written.";
-    strategyInstructions = `MODE: MAXIMUM THIRD-PARTY AI DETECTOR BYPASS
-- Aggressively dismantle every statistical and structural LLM fingerprint (paragraph uniformity, opener chains, antithetical symmetry, predictable collocations, em-dash cadence).
-- Preserve 100% of plot events, facts, character names, timestamps, numbers, and Markdown headings — change HOW it is written, never WHAT happens.`;
+    systemPersona = "You are a senior developmental & line editor at a top publishing house performing a focused editorial cleanup and craft polish.";
+    strategyInstructions = `MODE: EDITORIAL CLEANUP & LINE POLISH (RECOMMENDED)
+- Cut narrator over-explaining (Show, Don't Tell), tighten pacing, kill "X, not Y" crutches and stock clichés, sharpen dialogue, clean up any stray draft notes or truncated sentences, and end scenes on concrete beats.
+- Preserve 100% of plot events, facts, character names, timestamps, numbers, and Markdown headings.`;
   }
 
   const selectedGenreGuideline = genreGuideline[genre] || genreGuideline.general;
 
   const prompt = `${systemPersona}
 
-TASK: Rewrite the manuscript text below to eliminate all AI-detection fingerprints while preserving 100% of its facts, plot events, character names, numbers, timestamps, dialogue meaning, and Markdown headings/image tags.
+TASK: Edit and polish the manuscript text below to publication-house quality while preserving 100% of its plot events, facts, character names, numbers, timestamps, and Markdown headings/image tags.
 
-${antiFingerprintRules}
-
+${editorialCraftRules}
+${customBriefBlock}
 ${liveDefectBrief}
 
 CRITICAL LAWS:
-1. FACTUAL & LENGTH INTEGRITY: Keep every plot point, name, date, number, Markdown heading (## / ###), blockquote, and image placeholder intact. Keep roughly the same total word count (within ±15%) — NEVER summarize or shorten the chapter!
+1. FACTUAL & LENGTH INTEGRITY: Keep every plot point, name, date, number, Markdown heading (## / ###), blockquote, and image placeholder intact. Keep roughly the same total word count (within -20% to +15%; trimming redundant fluff is encouraged, NEVER summarize away scenes).
 2. ${selectedGenreGuideline}
 3. ${intensityGuideline}
 4. ${strategyInstructions}
 5. OUTPUT ONLY the complete revised Markdown text in ${language}. No preamble, no notes, no fences.
 ${getNorwegianStyleDirective(language)}
 
-MANUSCRIPT TEXT TO REWRITE:
+MANUSCRIPT TEXT TO EDIT:
 """
 ${content}
 """`;
 
-  const temp = mode === 'bypass' ? 0.96 : mode === 'authorial' ? 0.92 : 0.90;
+  const temp = mode === 'authorial' ? 0.85 : mode === 'dialogue' ? 0.82 : 0.78;
   const { text } = await runHumanizerModelCall(systemPersona, prompt, {
     apiKey,
     modelOverride,
@@ -4159,8 +4437,8 @@ ${content}
   const cleaned = sanitizeAiBuzzwords((text || content).replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim());
   const origWords = content.split(/\s+/).filter(Boolean).length;
   const newWords = cleaned.split(/\s+/).filter(Boolean).length;
-  if (origWords > 100 && newWords < origWords * 0.7) {
-    console.warn(`Humanizer output was truncated (${newWords} vs ${origWords} words). Keeping original to protect manuscript.`);
+  if (origWords > 100 && newWords < origWords * 0.65) {
+    console.warn(`Editorial output was truncated (${newWords} vs ${origWords} words). Keeping original to protect manuscript.`);
     return content;
   }
   return cleaned;
@@ -4259,7 +4537,7 @@ function findTopRepeatedOpeners(text: string): Array<{ word: string; count: numb
 export async function humanizeManuscriptIdiotProof(
   content: string,
   options: {
-    mode?: 'bypass' | 'natural' | 'authorial';
+    mode?: EditorialStrategyMode;
     apiKey?: string;
     language?: string;
     intensity?: 'light' | 'moderate' | 'deep';
@@ -4267,54 +4545,49 @@ export async function humanizeManuscriptIdiotProof(
     modelOverride?: string;
     targetMaxAi?: number;
     maxPasses?: number;
+    editorialBrief?: string[];
     onProgress?: (msg: string) => void;
   } = {}
 ): Promise<IdiotProofHumanizeResult> {
   const {
-    mode = 'bypass',
+    mode = 'editorial_cleanup',
     apiKey,
     language = 'English',
-    intensity = 'deep',
+    intensity = 'moderate',
     genre = 'narrative',
     modelOverride = 'auto',
     targetMaxAi = 22,
-    maxPasses = 3,
+    maxPasses = 2,
+    editorialBrief,
     onProgress
   } = options;
 
   const initialReport = analyzeAiScore(content);
   const origWords = content.split(/\s+/).filter(Boolean).length;
   const passLog: string[] = [
-    `Initial Forensic Scan: ${initialReport.aiProbability}% AI Risk (${initialReport.highRiskParagraphCount} high-risk paragraphs, micro-staccato ${initialReport.breakdown.paragraphUniformityRisk}%)`
+    `Initial Craft Scan: ${100 - initialReport.aiProbability}/100 Prose Naturalness (${initialReport.highRiskParagraphCount} stiff paragraphs, ${initialReport.flaggedBuzzwords.reduce((a, b) => a + b.count, 0)} clichés)`
   ];
 
-  // Pre-merge micro-narration paragraphs in bypass/deep mode so the LLM stops copying staccato line breaks verbatim
+  // Pre-merge micro-narration paragraphs only when heavily staccato and not dialogue-only mode
   const preparedInput =
-    (mode === 'bypass' || intensity === 'deep') && initialReport.breakdown.paragraphUniformityRisk >= 45
+    mode !== 'dialogue' && intensity === 'deep' && initialReport.breakdown.paragraphUniformityRisk >= 55
       ? mergeMicroNarrationParagraphs(content)
       : content;
   if (preparedInput !== content) {
-    passLog.push(`Pre-merged consecutive micro-narration paragraphs before Pass 1 (dialogue & headings preserved).`);
+    passLog.push(`Smoothed consecutive 1–2 sentence narration streaks before Pass 1 (dialogue & headings preserved).`);
   }
 
   const topOpeners = findTopRepeatedOpeners(preparedInput);
   const openerNote =
     topOpeners.length > 0
-      ? `REPEATED SENTENCE OPENERS TO BREAK: ${topOpeners.map(o => `"${o.word}" (${o.count}x)`).join(', ')}`
-      : 'Vary every sentence opener naturally.';
+      ? `REPEATED SENTENCE OPENERS TO VARY: ${topOpeners.map(o => `"${o.word}" (${o.count}x)`).join(', ')}`
+      : 'Vary sentence openers naturally.';
 
-  onProgress?.(`Pass 1/${maxPasses}: Dismantling AI cadence, micro-paragraphs & opener patterns (initial ${initialReport.aiProbability}% AI risk)...`);
-  let bestContent = await humanizeManuscript(preparedInput, mode, apiKey, language, intensity, genre, modelOverride, initialReport);
-  // Apply one safe post-pass micro-merger if the model still echoed short narration streaks
-  if (mode === 'bypass' || intensity === 'deep') {
-    const afterCheck = analyzeAiScore(bestContent);
-    if (afterCheck.breakdown.paragraphUniformityRisk >= 55) {
-      bestContent = mergeMicroNarrationParagraphs(bestContent);
-    }
-  }
+  onProgress?.(`Pass 1/${maxPasses}: Running editorial cleanup & line polish${editorialBrief?.length ? ` (${editorialBrief.length} brief items)` : ''}...`);
+  let bestContent = await humanizeManuscript(preparedInput, mode, apiKey, language, intensity, genre, modelOverride, initialReport, editorialBrief);
   let bestReport = analyzeAiScore(bestContent);
   let passesRun = 1;
-  passLog.push(`Pass 1 Result: ${bestReport.aiProbability}% AI Risk (micro-staccato ${bestReport.breakdown.paragraphUniformityRisk}%, ${bestReport.highRiskParagraphCount} high-risk)`);
+  passLog.push(`Pass 1 Result: ${100 - bestReport.aiProbability}/100 Naturalness (${bestReport.highRiskParagraphCount} stiff paragraphs remaining)`);
 
   let usedModelLabel =
     modelOverride && modelOverride !== 'auto' && modelOverride !== 'gemini'

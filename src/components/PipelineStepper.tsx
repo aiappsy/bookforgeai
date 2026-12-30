@@ -74,8 +74,8 @@ export const PIPELINE_STEPS: PipelineStep[] = [
   },
   {
     id: 4,
-    label: 'Humanize',
-    sublabel: 'Anti-AI & Flow',
+    label: 'Polish',
+    sublabel: 'Editorial & QA',
     icon: Sparkles,
     targetView: 'humanizer',
     isComplete: () => false,
