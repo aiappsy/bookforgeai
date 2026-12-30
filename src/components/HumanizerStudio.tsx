@@ -26,11 +26,14 @@ import {
   humanizeManuscriptIdiotProof,
   runEditorialCraftAudit,
   runManuscriptHygieneScan,
+  scrubPublishArtifactsDeterministic,
+  runDeepArtifactSweep,
   isFrontOrBackMatterChapter,
   AiScoreReport,
   EditorialCraftAuditResult,
   EditorialStrategyMode,
-  ManuscriptHygieneReport
+  ManuscriptHygieneReport,
+  DeepArtifactFinding
 } from '../services/geminiService';
 import {
   getCachedOpenRouterModels,
@@ -99,6 +102,13 @@ export function HumanizerStudio({
   const [editorialAudit, setEditorialAudit] = useState<EditorialCraftAuditResult | null>(null);
   const [selectedFixes, setSelectedFixes] = useState<Record<number, boolean>>({});
   const [showParagraphNotes, setShowParagraphNotes] = useState<boolean>(false);
+
+  // Deep Publish-Readiness Page-by-Page Artifact Sweep
+  const [isSweepingArtifacts, setIsSweepingArtifacts] = useState(false);
+  const [sweepProgress, setSweepProgress] = useState<string>('');
+  const [sweepCompletedCount, setSweepCompletedCount] = useState<number>(0);
+  const [deepArtifacts, setDeepArtifacts] = useState<Array<{ chapterId: string; chapterNum: number; chapterTitle: string; finding: DeepArtifactFinding }>>([]);
+  const [cleanAllNotice, setCleanAllNotice] = useState<string>('');
 
   useEffect(() => {
     setHasOpenRouterKey(!!getOpenRouterKey());
@@ -170,8 +180,21 @@ export function HumanizerStudio({
     const idx = issue.paragraphIndex - 1;
     if (idx < 0 || idx >= paragraphs.length) return;
 
-    if (issue.category === 'meta_note') {
-      paragraphs.splice(idx, 1);
+    if (issue.category === 'meta_note' || issue.category === 'import_artifact' || issue.category === 'placeholder') {
+      if (issue.category === 'placeholder') {
+        const stripped = paragraphs[idx]
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/\[(?:todo|tbd|insert|note(?:\s+to\s+self)?|placeholder|edit|check|fix|add\s+scene|verify)[^\]]*\]/gi, '')
+          .replace(/<<[^>]{2,80}>>/g, '')
+          .trim();
+        if (stripped) {
+          paragraphs[idx] = stripped;
+        } else {
+          paragraphs.splice(idx, 1);
+        }
+      } else {
+        paragraphs.splice(idx, 1);
+      }
       onUpdateChapterContent(ch.id, paragraphs.join('\n\n').trim());
     } else if (issue.category === 'cutoff_sentence') {
       const cur = paragraphs[idx].trim();
@@ -183,6 +206,129 @@ export function HumanizerStudio({
       paragraphs[idx] = paragraphs[idx].replace(/\b([A-Za-zÆØÅæøå]{2,})\s+\1\b/i, '$1');
       onUpdateChapterContent(ch.id, paragraphs.join('\n\n').trim());
     }
+  };
+
+  const handleCleanAllPublishBlockers = () => {
+    const targetChapters = scope === 'single' && selectedChapter ? [selectedChapter] : chapters;
+    const updates: { id: string; content: string }[] = [];
+    let totalCleaned = 0;
+
+    targetChapters.forEach((ch) => {
+      const res = scrubPublishArtifactsDeterministic(ch.title, ch.content);
+      if (res.removedCount > 0 && res.cleaned !== ch.content) {
+        updates.push({ id: ch.id, content: res.cleaned });
+        totalCleaned += res.removedCount;
+      }
+    });
+
+    if (updates.length === 0) {
+      setCleanAllNotice('Zero instant QA blockers found — manuscript is clean.');
+      return;
+    }
+
+    if (updates.length === 1) {
+      onUpdateChapterContent(updates[0].id, updates[0].content);
+    } else {
+      onUpdateAllChaptersContent(updates);
+    }
+    setCleanAllNotice(`Cleaned ${totalCleaned} publishing blocker${totalCleaned > 1 ? 's' : ''} across ${updates.length} chapter${updates.length > 1 ? 's' : ''} (saved to Revision History).`);
+  };
+
+  const handleRunDeepPublishSweep = async () => {
+    const targetChapters =
+      scope === 'single' && selectedChapter
+        ? [selectedChapter]
+        : chapters.filter(c => c.content.trim().length > 0);
+    if (targetChapters.length === 0) return;
+
+    setIsSweepingArtifacts(true);
+    setDeepArtifacts([]);
+    setSweepCompletedCount(0);
+    setCleanAllNotice('');
+
+    const allFound: Array<{ chapterId: string; chapterNum: number; chapterTitle: string; finding: DeepArtifactFinding }> = [];
+
+    try {
+      for (let i = 0; i < targetChapters.length; i++) {
+        const ch = targetChapters[i];
+        const chIdx = chapters.findIndex(c => c.id === ch.id) + 1;
+        setSweepProgress(`Sweeping ${i + 1}/${targetChapters.length}: "${ch.title}" for any AI/draft traces...`);
+
+        try {
+          const { findings } = await runDeepArtifactSweep(ch.title, ch.content, language, customApiKey, modelOverride);
+          findings.forEach(f => {
+            // Only keep findings that actually exist in the chapter text
+            if (ch.content.includes(f.exactText) || ch.content.toLowerCase().includes(f.exactText.toLowerCase().slice(0, 40))) {
+              allFound.push({ chapterId: ch.id, chapterNum: chIdx, chapterTitle: ch.title, finding: f });
+            }
+          });
+          setDeepArtifacts([...allFound]);
+          setSweepCompletedCount(i + 1);
+        } catch (err: any) {
+          console.error(`Sweep error on chapter ${chIdx}:`, err);
+          if (err.message?.includes('429') || err.message?.includes('RESOURCE_EXHAUSTED')) {
+            alert(`Rate limit reached at chapter ${i + 1}/${targetChapters.length}. Showing findings gathered so far.`);
+            break;
+          }
+        }
+
+        if (i < targetChapters.length - 1) {
+          await new Promise(r => setTimeout(r, 600));
+        }
+      }
+    } finally {
+      setIsSweepingArtifacts(false);
+      setSweepProgress('');
+    }
+  };
+
+  const handleRemoveDeepArtifact = (item: { chapterId: string; finding: DeepArtifactFinding }) => {
+    const ch = chapters.find(c => c.id === item.chapterId);
+    if (!ch) return;
+    const target = item.finding.exactText.trim();
+    let updated = ch.content;
+    if (updated.includes(target)) {
+      updated = updated.replace(target, '').replace(/\n{3,}/g, '\n\n').trim();
+    } else {
+      // Fallback: remove paragraph containing the first 50 chars
+      const needle = target.slice(0, 50).toLowerCase();
+      updated = ch.content
+        .split(/\n{2,}/)
+        .filter(p => !p.toLowerCase().includes(needle))
+        .join('\n\n')
+        .trim();
+    }
+    onUpdateChapterContent(ch.id, updated);
+    setDeepArtifacts(prev => prev.filter(x => !(x.chapterId === item.chapterId && x.finding.exactText === item.finding.exactText)));
+  };
+
+  const handleRemoveAllDeepArtifacts = () => {
+    if (deepArtifacts.length === 0) return;
+    const byChapter = new Map<string, string>();
+    deepArtifacts.forEach(item => {
+      const base = byChapter.get(item.chapterId) ?? chapters.find(c => c.id === item.chapterId)?.content ?? '';
+      const target = item.finding.exactText.trim();
+      let next = base;
+      if (next.includes(target)) {
+        next = next.replace(target, '').replace(/\n{3,}/g, '\n\n').trim();
+      } else {
+        const needle = target.slice(0, 50).toLowerCase();
+        next = next
+          .split(/\n{2,}/)
+          .filter(p => !p.toLowerCase().includes(needle))
+          .join('\n\n')
+          .trim();
+      }
+      byChapter.set(item.chapterId, next);
+    });
+    const updates = Array.from(byChapter.entries()).map(([id, content]) => ({ id, content }));
+    if (updates.length === 1) {
+      onUpdateChapterContent(updates[0].id, updates[0].content);
+    } else if (updates.length > 1) {
+      onUpdateAllChaptersContent(updates);
+    }
+    setCleanAllNotice(`Removed all ${deepArtifacts.length} non-publishable artifact${deepArtifacts.length > 1 ? 's' : ''} across ${updates.length} chapter${updates.length > 1 ? 's' : ''}.`);
+    setDeepArtifacts([]);
   };
 
   const sourceTextToAnalyze = useMemo(() => {
@@ -910,28 +1056,114 @@ export function HumanizerStudio({
             )}
           </div>
 
-          {/* Pre-Flight Manuscript Hygiene & QA Scanner (Instant, Zero API Cost) */}
+          {/* Pre-Flight Publish-Ready Hygiene & Artifact Scrubber */}
           <div className="bg-white rounded-2xl border border-zinc-200 p-6 shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-zinc-900 flex items-center gap-2">
-                <ClipboardCheck className="w-4 h-4 text-emerald-600" />
-                Pre-Flight Manuscript Hygiene &amp; QA Scan (Instant)
-              </h3>
-              <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
-                hygieneReport.errorCount > 0
-                  ? 'bg-red-100 text-red-800'
-                  : hygieneReport.warningCount > 0
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-emerald-100 text-emerald-800'
-              }`}>
-                {hygieneReport.issues.length === 0 ? 'All Clear' : `${hygieneReport.issues.length} item${hygieneReport.issues.length > 1 ? 's' : ''}`}
-              </span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-900 flex items-center gap-2">
+                  <ClipboardCheck className="w-4 h-4 text-emerald-600" />
+                  Publish-Ready Pre-Flight Scrubber (Zero AI / Draft Traces)
+                </h3>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  Checks every page for AI notes, assistant chatter, placeholders, leftover page numbers, cut-off sentences, and formatting junk.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {hygieneReport.errorCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleCleanAllPublishBlockers}
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs cursor-pointer transition-colors"
+                  >
+                    Clean All {hygieneReport.errorCount} Blockers (Instant)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleRunDeepPublishSweep}
+                  disabled={isSweepingArtifacts || chapters.length === 0}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white shadow-xs cursor-pointer transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                  title="AI proofreader sweeps every chapter ONLY to detect & delete hidden AI notes, outline text, or non-publishable traces (never rewrites story prose)"
+                >
+                  {isSweepingArtifacts ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Sweeping...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ScanSearch className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Deep Page-by-Page Sweep</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
+
+            {isSweepingArtifacts && sweepProgress && (
+              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-xs font-semibold text-indigo-900 flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                <span>{sweepProgress}</span>
+              </div>
+            )}
+
+            {cleanAllNotice && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-semibold text-emerald-900 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{cleanAllNotice}</span>
+              </div>
+            )}
+
+            {/* Deep Sweep Results */}
+            {!isSweepingArtifacts && sweepCompletedCount > 0 && (
+              deepArtifacts.length === 0 ? (
+                <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-xl text-xs font-bold text-emerald-900 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>
+                    Deep Sweep Verified: 0 AI notes, draft comments, or non-publishable traces found across {sweepCompletedCount} chapter{sweepCompletedCount > 1 ? 's' : ''}!
+                  </span>
+                </div>
+              ) : (
+                <div className="p-4 bg-red-50 border border-red-200 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-red-950">
+                      Deep Sweep Found {deepArtifacts.length} Hidden Non-Publishable Trace{deepArtifacts.length > 1 ? 's' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRemoveAllDeepArtifacts}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-red-600 hover:bg-red-500 text-white cursor-pointer"
+                    >
+                      Delete All {deepArtifacts.length} Traces
+                    </button>
+                  </div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {deepArtifacts.map((item, idx) => (
+                      <div key={idx} className="p-2.5 bg-white rounded-lg border border-red-200 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2 font-bold">
+                          <span className="text-red-900">Ch {item.chapterNum}: {item.chapterTitle} — {item.finding.reason}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDeepArtifact(item)}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer shrink-0"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                        <p className="text-[11px] font-mono text-zinc-700 bg-zinc-50 p-2 rounded border border-zinc-200">
+                          "{item.finding.exactText.slice(0, 220)}{item.finding.exactText.length > 220 ? '…' : ''}"
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )
+            )}
 
             {hygieneReport.issues.length === 0 ? (
               <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>No stray draft notes, cut-off sentences, or accidental double words detected.</span>
+                <span>Instant Scan Clear: no stray AI notes, placeholders, leftover page numbers, cut-off sentences, or double words detected.</span>
               </div>
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
@@ -949,14 +1181,16 @@ export function HumanizerStudio({
                         {issue.title}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {(issue.category === 'meta_note' || issue.category === 'cutoff_sentence' || issue.category === 'double_word') && (
+                        {(issue.category === 'meta_note' || issue.category === 'import_artifact' || issue.category === 'placeholder' || issue.category === 'cutoff_sentence' || issue.category === 'double_word') && (
                           <button
                             type="button"
                             onClick={() => handleQuickFixHygieneIssue(issue)}
                             className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer transition-colors"
                           >
-                            {issue.category === 'meta_note'
-                              ? 'Delete Note'
+                            {issue.category === 'meta_note' || issue.category === 'import_artifact'
+                              ? 'Delete'
+                              : issue.category === 'placeholder'
+                              ? 'Strip Tag'
                               : issue.category === 'cutoff_sentence'
                               ? 'Add Period'
                               : 'Fix Typo'}

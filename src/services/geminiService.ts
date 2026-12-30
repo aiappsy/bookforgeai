@@ -3426,7 +3426,7 @@ export interface DeepNeuralAuditResult {
 export interface ManuscriptHygieneIssue {
   id: string;
   severity: 'error' | 'warning' | 'info';
-  category: 'meta_note' | 'cutoff_sentence' | 'metadata_leak' | 'double_word' | 'antithesis_cliche';
+  category: 'meta_note' | 'cutoff_sentence' | 'metadata_leak' | 'double_word' | 'antithesis_cliche' | 'import_artifact' | 'placeholder';
   title: string;
   detail: string;
   snippet: string;
@@ -3979,26 +3979,90 @@ export function runManuscriptHygieneScan(title: string, content: string): Manusc
     /\bexpanding it to match the length and psychological depth\b/i,
     /\bmaintaining the .+-style focus on\b/i,
     /\bthe chapter explores the moral complexity\b/i,
-    /\bhere is the revised (chapter|section|text)\b/i,
+    /^\s*(sure|certainly|of course|absolutely)[,!.]?\s+(here is|below is|i have|i've)/i,
+    /\bhere is the (revised|rewritten|updated|polished|edited|cleaned) (chapter|section|text|version|manuscript)\b/i,
+    /\b(i hope this helps|let me know if you('d| would) like|feel free to ask|would you like me to)\b/i,
+    /\b(summary of (changes|edits)|key improvements made|editorial changes applied|word count:\s*\d+)\b/i,
     /\bas an ai( language model)?\b/i,
-    /\b\[(?:todo|insert|note to self|tbd|placeholder)[^\]]*\]/i,
-    /\bnote:\s*(this chapter|i have|we have|revised to)\b/i
+    /\bnote:\s*(this chapter|i have|we have|revised to|removed|edited)\b/i,
+    /^\s*```/
+  ];
+
+  const placeholderPatterns: RegExp[] = [
+    /\[(?:todo|tbd|insert|note(?:\s+to\s+self)?|placeholder|edit|check|fix|add\s+scene|verify)[^\]]*\]/i,
+    /<<[^>]{2,80}>>/,
+    /<!--[\s\S]*?-->/
   ];
 
   paragraphs.forEach((p, idx) => {
     const pNum = idx + 1;
-    // Skip markdown headings & horizontal rules
+
+    // 0. Check for stray markdown code fences, raw HTML tags, broken unicode, or standalone page numbers
+    if (/^\s*```/.test(p)) {
+      issues.push({
+        id: `artifact-fence-${pNum}`,
+        severity: 'error',
+        category: 'import_artifact',
+        title: 'Stray Markdown code fence (```)',
+        detail: 'Leftover formatting artifact from AI output or Markdown export.',
+        snippet: p.slice(0, 120),
+        paragraphIndex: pNum
+      });
+      return;
+    }
+
     if (/^(#{1,6}\s|---|===|\* \* \*|!\[)/.test(p)) return;
 
-    // 1. Stray draft / AI meta-commentary notes
+    if (/^\s*(?:page\s+\d+|-\s*\d+\s*-|\d{1,4})\s*$/i.test(p)) {
+      issues.push({
+        id: `artifact-page-${pNum}`,
+        severity: 'error',
+        category: 'import_artifact',
+        title: `Leftover page number ("${p.trim()}")`,
+        detail: 'Standalone page number from PDF/document import that should not appear in the published text.',
+        snippet: p.trim(),
+        paragraphIndex: pNum
+      });
+      return;
+    }
+
+    if (/[\u00ad\ufffd]|<\/?(?:p|br|div|span|b|i|strong|em)\b|&nbsp;/i.test(p)) {
+      issues.push({
+        id: `artifact-markup-${pNum}`,
+        severity: 'error',
+        category: 'import_artifact',
+        title: 'Leftover HTML tag or broken character',
+        detail: 'Contains raw HTML markup (&nbsp;, <br>, <p>) or broken invisible characters from import.',
+        snippet: p.slice(0, 160) + (p.length > 160 ? '…' : ''),
+        paragraphIndex: pNum
+      });
+    }
+
+    // 1. Stray draft / AI meta-commentary notes & assistant chatter
     for (const rx of metaNotePatterns) {
       if (rx.test(p)) {
         issues.push({
           id: `meta-${pNum}`,
           severity: 'error',
           category: 'meta_note',
-          title: 'Stray draft or AI meta-commentary note',
-          detail: 'This paragraph looks like an author/LLM outline note left inside the manuscript and should be deleted before publishing.',
+          title: 'Stray AI note or assistant commentary',
+          detail: 'Non-story AI/draft note left inside the manuscript that must be deleted before publishing.',
+          snippet: p.slice(0, 180) + (p.length > 180 ? '…' : ''),
+          paragraphIndex: pNum
+        });
+        break;
+      }
+    }
+
+    // 1b. Author/editor placeholders ([TODO], [INSERT], HTML comments)
+    for (const rx of placeholderPatterns) {
+      if (rx.test(p)) {
+        issues.push({
+          id: `placeholder-${pNum}`,
+          severity: 'error',
+          category: 'placeholder',
+          title: 'Unfinished placeholder or draft tag',
+          detail: 'Contains a bracketed placeholder or HTML comment that should not appear in the published book.',
           snippet: p.slice(0, 180) + (p.length > 180 ? '…' : ''),
           paragraphIndex: pNum
         });
@@ -4065,6 +4129,153 @@ export function runManuscriptHygieneScan(title: string, content: string): Manusc
     warningCount,
     readinessScore
   };
+}
+
+/**
+ * Deterministically removes all non-publishable artifacts from a chapter WITHOUT rewriting story prose:
+ * - Stray AI/LLM meta-commentary notes, assistant preambles/outros, word count notes
+ * - Unfinished [TODO]/[INSERT]/[NOTE] tags & HTML comments
+ * - Leftover standalone page numbers, Markdown code fences, raw HTML tags, soft hyphens / replacement chars
+ * - Accidental doubled words ("the the")
+ * - Truncated paragraph endings missing terminal punctuation (appends period cleanly)
+ */
+export function scrubPublishArtifactsDeterministic(
+  title: string,
+  content: string
+): { cleaned: string; removedCount: number; log: string[] } {
+  const metaCheck = isFrontOrBackMatterChapter(title, content);
+  const rawParagraphs = (content || '').split(/\n{2,}/);
+  const kept: string[] = [];
+  const log: string[] = [];
+  let removedCount = 0;
+
+  const dropParagraphPatterns: RegExp[] = [
+    /\bthis continues the narrative by\b/i,
+    /\bthis continuation incorporates\b/i,
+    /\bincorporating the .+ storyline from the source material\b/i,
+    /\bstoryline from the source material\b/i,
+    /\bexpanding it to match the length and psychological depth\b/i,
+    /\bmaintaining the .+-style focus on\b/i,
+    /\bthe chapter explores the moral complexity\b/i,
+    /^\s*(sure|certainly|of course|absolutely)[,!.]?\s+(here is|below is|i have|i've)/i,
+    /\bhere is the (revised|rewritten|updated|polished|edited|cleaned) (chapter|section|text|version|manuscript)\b/i,
+    /\b(i hope this helps|let me know if you('d| would) like|feel free to ask|would you like me to)\b/i,
+    /\b(summary of (changes|edits)|key improvements made|editorial changes applied|word count:\s*\d+)\b/i,
+    /\bas an ai( language model)?\b/i,
+    /\bnote:\s*(this chapter|i have|we have|revised to|removed|edited)\b/i,
+    /^\s*```[\w-]*\s*$/,
+    /^\s*(?:page\s+\d+|-\s*\d+\s*-|\d{1,4})\s*$/i
+  ];
+
+  for (let i = 0; i < rawParagraphs.length; i++) {
+    let p = rawParagraphs[i].trim();
+    if (!p) continue;
+
+    // Drop entire paragraph if it's a pure AI note, code fence, or standalone page number
+    if (dropParagraphPatterns.some(rx => rx.test(p))) {
+      removedCount++;
+      log.push(`Removed non-story artifact: "${p.slice(0, 75)}${p.length > 75 ? '…' : ''}"`);
+      continue;
+    }
+
+    // Strip inline HTML comments, placeholder tags, broken unicode, and raw HTML tags
+    const beforeInline = p;
+    p = p
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\[(?:todo|tbd|insert|note(?:\s+to\s+self)?|placeholder|edit|check|fix|add\s+scene|verify)[^\]]*\]/gi, '')
+      .replace(/[\u00ad\ufffd]/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/<\/?(?:p|br|div|span|b|i|strong|em)\b[^>]*>/gi, '')
+      .replace(/\b([A-Za-zÆØÅæøå]{2,})\s+\1\b/gi, (m, w) => (['had', 'that', 'is'].includes(w.toLowerCase()) ? m : w))
+      .replace(/ {2,}/g, ' ')
+      .trim();
+
+    if (p !== beforeInline) {
+      removedCount++;
+      log.push(`Cleaned inline artifact/typo in paragraph #${i + 1}`);
+    }
+
+    if (!p) continue;
+
+    // Fix truncated paragraph ending missing punctuation (skip headings, rules, front/back matter, and signed notes)
+    const wordCount = p.split(/\s+/).filter(Boolean).length;
+    if (!metaCheck.isMeta && wordCount >= 8 && !/^(#{1,6}\s|---|===|\* \* \*|!\[)/.test(p)) {
+      const stripped = p.replace(/[\*_`]+$/g, '').trim();
+      const isSignedNote = /[-–—]\s*[A-ZÆØÅ][A-Za-zÆØÅæøå.'-]+(?:\s+[A-ZÆØÅ][A-Za-zÆØÅæøå.'-]+)?$/.test(stripped);
+      if (stripped && !isSignedNote && !/[.!?…"”»'’)\]:—–-]$/.test(stripped)) {
+        p = p + '.';
+        removedCount++;
+        log.push(`Added missing period at end of paragraph #${i + 1}`);
+      }
+    }
+
+    kept.push(p);
+  }
+
+  return {
+    cleaned: kept.join('\n\n'),
+    removedCount,
+    log
+  };
+}
+
+export interface DeepArtifactFinding {
+  exactText: string;
+  reason: string;
+}
+
+/**
+ * Deep LLM Page-by-Page Publish-Readiness Sweep.
+ * Scans a chapter ONLY for non-publishable artifacts (hidden AI commentary, author notes,
+ * prompt echoes, meta-summaries, leftover page headers/footers, or broken draft fragments).
+ * Returns exact verbatim snippets to remove — NEVER rewrites story prose and returns [] when clean.
+ */
+export async function runDeepArtifactSweep(
+  title: string,
+  content: string,
+  language: string = 'English',
+  apiKey?: string,
+  modelOverride: string = 'auto'
+): Promise<{ findings: DeepArtifactFinding[]; modelUsed: string }> {
+  const systemInstruction = `You are a strict pre-press book proofreader checking a chapter RIGHT BEFORE printing/KDP publication.
+Your ONLY job is to find non-story text that MUST NOT appear in the published book:
+- Hidden AI/LLM meta-commentary, assistant replies, or continuation notes (e.g. "This chapter continues...", "Here is the revised version...", "Maintaining a thriller tone...")
+- Author/editor notes, TODOs, placeholders, or outline reminders
+- Leftover PDF running headers/footers, page numbers, or broken import junk
+- Accidental prompt echoes or copy-paste duplicates
+
+DO NOT flag normal story prose, dialogue, style, or grammar preferences.
+If the chapter has ZERO non-publishable artifacts, return {"findings": []}.
+Respond ONLY in valid JSON: {"findings": [{"exactText": "exact verbatim text from the chapter", "reason": "brief reason"}]}.`;
+
+  const userPrompt = `CHAPTER TITLE: ${title}
+LANGUAGE: ${language}
+
+SCAN THIS FULL CHAPTER FOR ANY NON-PUBLISHABLE ARTIFACTS OR AI/DRAFT NOTES:
+"""
+${content}
+"""`;
+
+  const { text: raw, modelUsed } = await runHumanizerModelCall(systemInstruction, userPrompt, {
+    apiKey,
+    modelOverride,
+    temperature: 0.1,
+    maxTokens: 1500,
+    jsonMode: true
+  });
+
+  try {
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const parsed = JSON.parse(cleaned);
+    const findings: DeepArtifactFinding[] = Array.isArray(parsed.findings)
+      ? parsed.findings
+          .filter((f: any) => f && typeof f.exactText === 'string' && f.exactText.trim().length > 3)
+          .map((f: any) => ({ exactText: f.exactText.trim(), reason: String(f.reason || 'Non-publishable artifact') }))
+      : [];
+    return { findings, modelUsed };
+  } catch {
+    return { findings: [], modelUsed };
+  }
 }
 
 /**
