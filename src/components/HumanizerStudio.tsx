@@ -125,9 +125,14 @@ export function HumanizerStudio({
     return map;
   }, [chapters]);
 
-  const hygieneReport: ManuscriptHygieneReport = useMemo(() => {
+  const hygieneReport: ManuscriptHygieneReport & { issueChapterMap: Record<string, string> } = useMemo(() => {
+    const issueChapterMap: Record<string, string> = {};
     if (scope === 'single' && selectedChapter) {
-      return runManuscriptHygieneScan(selectedChapter.title, selectedChapter.content);
+      const rep = runManuscriptHygieneScan(selectedChapter.title, selectedChapter.content);
+      rep.issues.forEach(iss => {
+        issueChapterMap[iss.id] = selectedChapter.id;
+      });
+      return { ...rep, issueChapterMap };
     }
     // Aggregate across all story chapters
     const allIssues: ManuscriptHygieneReport['issues'] = [];
@@ -135,9 +140,11 @@ export function HumanizerStudio({
       if (protectFrontBackMatter && chapterMetaMap[ch.id]?.isMeta) return;
       const rep = runManuscriptHygieneScan(ch.title, ch.content);
       rep.issues.forEach(iss => {
+        const scopedId = `${ch.id}-${iss.id}`;
+        issueChapterMap[scopedId] = ch.id;
         allIssues.push({
           ...iss,
-          id: `${ch.id}-${iss.id}`,
+          id: scopedId,
           title: `Ch ${idx + 1} (${ch.title.slice(0, 28)}): ${iss.title}`
         });
       });
@@ -149,9 +156,34 @@ export function HumanizerStudio({
       issues: allIssues,
       errorCount,
       warningCount,
-      readinessScore: Math.max(25, Math.min(100, 100 - errorCount * 12 - warningCount * 4))
+      readinessScore: Math.max(25, Math.min(100, 100 - errorCount * 12 - warningCount * 4)),
+      issueChapterMap
     };
   }, [scope, selectedChapter, chapters, protectFrontBackMatter, chapterMetaMap]);
+
+  const handleQuickFixHygieneIssue = (issue: ManuscriptHygieneReport['issues'][number]) => {
+    const targetChapterId = hygieneReport.issueChapterMap[issue.id];
+    const ch = chapters.find(c => c.id === targetChapterId);
+    if (!ch || !issue.paragraphIndex) return;
+
+    const paragraphs = ch.content.split(/\n{2,}/);
+    const idx = issue.paragraphIndex - 1;
+    if (idx < 0 || idx >= paragraphs.length) return;
+
+    if (issue.category === 'meta_note') {
+      paragraphs.splice(idx, 1);
+      onUpdateChapterContent(ch.id, paragraphs.join('\n\n').trim());
+    } else if (issue.category === 'cutoff_sentence') {
+      const cur = paragraphs[idx].trim();
+      if (!/[.!?…"”»'’)\]:—–-]$/.test(cur)) {
+        paragraphs[idx] = cur + '.';
+        onUpdateChapterContent(ch.id, paragraphs.join('\n\n').trim());
+      }
+    } else if (issue.category === 'double_word') {
+      paragraphs[idx] = paragraphs[idx].replace(/\b([A-Za-zÆØÅæøå]{2,})\s+\1\b/i, '$1');
+      onUpdateChapterContent(ch.id, paragraphs.join('\n\n').trim());
+    }
+  };
 
   const sourceTextToAnalyze = useMemo(() => {
     if (scope === 'single') {
@@ -168,6 +200,11 @@ export function HumanizerStudio({
     return analyzeAiScore(sourceTextToAnalyze);
   }, [sourceTextToAnalyze]);
 
+  // Snapshot report from before the last run so Before -> After stays accurate even when auto-apply is enabled
+  const baselineReport: AiScoreReport = useMemo(() => {
+    return lastOriginalText ? analyzeAiScore(lastOriginalText) : originalReport;
+  }, [lastOriginalText, originalReport]);
+
   const resultReport: AiScoreReport | null = useMemo(() => {
     if (!editedResult) return null;
     return analyzeAiScore(editedResult);
@@ -179,6 +216,7 @@ export function HumanizerStudio({
   }, [editedResult, selectedChapter]);
 
   const originalNaturalness = Math.max(0, Math.min(100, 100 - originalReport.aiProbability));
+  const baselineNaturalness = Math.max(0, Math.min(100, 100 - baselineReport.aiProbability));
   const resultNaturalness = resultReport ? Math.max(0, Math.min(100, 100 - resultReport.aiProbability)) : null;
 
   const stiffParagraphs = useMemo(() => {
@@ -910,11 +948,26 @@ export function HumanizerStudio({
                       <span className={issue.severity === 'error' ? 'text-red-950' : 'text-amber-950'}>
                         {issue.title}
                       </span>
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-extrabold shrink-0 ${
-                        issue.severity === 'error' ? 'bg-red-200 text-red-900' : 'bg-amber-200 text-amber-900'
-                      }`}>
-                        {issue.severity === 'error' ? 'Fix Before Publish' : 'Craft Note'}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(issue.category === 'meta_note' || issue.category === 'cutoff_sentence' || issue.category === 'double_word') && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickFixHygieneIssue(issue)}
+                            className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer transition-colors"
+                          >
+                            {issue.category === 'meta_note'
+                              ? 'Delete Note'
+                              : issue.category === 'cutoff_sentence'
+                              ? 'Add Period'
+                              : 'Fix Typo'}
+                          </button>
+                        )}
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-extrabold ${
+                          issue.severity === 'error' ? 'bg-red-200 text-red-900' : 'bg-amber-200 text-amber-900'
+                        }`}>
+                          {issue.severity === 'error' ? 'Fix Before Publish' : 'Craft Note'}
+                        </span>
+                      </div>
                     </div>
                     <p className="text-[11px] text-zinc-700">{issue.detail}</p>
                     <p className="text-[11px] font-mono text-zinc-600 bg-white/80 p-2 rounded border border-zinc-200/80">
@@ -1167,7 +1220,7 @@ export function HumanizerStudio({
                     <div className="flex items-center justify-between text-xs font-bold text-emerald-950">
                       <span>Prose Naturalness:</span>
                       <div>
-                        <span className="text-zinc-500 mr-1">{originalNaturalness}/100</span>
+                        <span className="text-zinc-500 mr-1">{baselineNaturalness}/100</span>
                         <ArrowRight className="w-3.5 h-3.5 text-emerald-600 inline" />
                         <span className="text-emerald-700 text-sm ml-1 font-extrabold">{resultNaturalness}/100</span>
                       </div>
@@ -1181,7 +1234,7 @@ export function HumanizerStudio({
                     <div className="flex items-center justify-between text-[11px] text-emerald-800">
                       <span>Clichés Remaining:</span>
                       <span className="font-bold">
-                        {originalReport.flaggedBuzzwords.reduce((a, b) => a + b.count, 0)} → {resultReport.flaggedBuzzwords.reduce((a, b) => a + b.count, 0)}
+                        {baselineReport.flaggedBuzzwords.reduce((a, b) => a + b.count, 0)} → {resultReport.flaggedBuzzwords.reduce((a, b) => a + b.count, 0)}
                       </span>
                     </div>
                     {resultHygiene && (

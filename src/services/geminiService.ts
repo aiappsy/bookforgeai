@@ -3943,9 +3943,10 @@ export function isFrontOrBackMatterChapter(title: string, content: string): { is
     /\bisbn[\s:-]*\d[\d-]{8,}/i,
     /copyright\s*©|©\s*\d{4}/i,
     /this is a work of fiction\.\s*similarities/i,
+    /entirely a work of fiction|any resemblance to real/i,
     /all rights reserved/i,
-    /first edition\./i,
-    /published by\s+.+,\s*\d{4}/i
+    /first edition\.|initial release/i,
+    /published by\s+.+,\s*\d{4}|publishing imprint/i
   ];
   const matchedSignals = copyrightSignals.filter(rx => rx.test(c));
   if (matchedSignals.length >= 2 && words < 450) {
@@ -3972,7 +3973,10 @@ export function runManuscriptHygieneScan(title: string, content: string): Manusc
 
   const metaNotePatterns: RegExp[] = [
     /\bthis continues the narrative by\b/i,
+    /\bthis continuation incorporates\b/i,
     /\bincorporating the .+ storyline from the source material\b/i,
+    /\bstoryline from the source material\b/i,
+    /\bexpanding it to match the length and psychological depth\b/i,
     /\bmaintaining the .+-style focus on\b/i,
     /\bthe chapter explores the moral complexity\b/i,
     /\bhere is the revised (chapter|section|text)\b/i,
@@ -3994,7 +3998,7 @@ export function runManuscriptHygieneScan(title: string, content: string): Manusc
           severity: 'error',
           category: 'meta_note',
           title: 'Stray draft or AI meta-commentary note',
-          detail: 'This paragraph looks like an author/LLM outline note left inside the manuscript and should be removed before publishing.',
+          detail: 'This paragraph looks like an author/LLM outline note left inside the manuscript and should be deleted before publishing.',
           snippet: p.slice(0, 180) + (p.length > 180 ? '…' : ''),
           paragraphIndex: pNum
         });
@@ -4002,11 +4006,12 @@ export function runManuscriptHygieneScan(title: string, content: string): Manusc
       }
     }
 
-    // 2. Cut-off / truncated sentence at end of paragraph (ignore short titles/lines < 6 words or protected metadata)
+    // 2. Cut-off / truncated sentence at end of paragraph (ignore short titles, protected metadata, and signed notes like "- Helen")
     const wordCount = p.split(/\s+/).filter(Boolean).length;
     if (!metaCheck.isMeta && wordCount >= 8) {
       const stripped = p.replace(/[\*_`]+$/g, '').trim();
-      if (stripped && !/[.!?…"”»'’)\]:—–-]$/.test(stripped)) {
+      const isSignedNote = /[-–—]\s*[A-ZÆØÅ][A-Za-zÆØÅæøå.'-]+(?:\s+[A-ZÆØÅ][A-Za-zÆØÅæøå.'-]+)?$/.test(stripped);
+      if (stripped && !isSignedNote && !/[.!?…"”»'’)\]:—–-]$/.test(stripped)) {
         issues.push({
           id: `cutoff-${pNum}`,
           severity: 'error',
