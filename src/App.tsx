@@ -8279,7 +8279,7 @@ export default function App() {
                                     descViewTab === 'html' ? 'bg-white text-zinc-900 shadow-2xs font-bold' : 'text-zinc-500 hover:text-zinc-800'
                                   }`}
                                 >
-                                  Raw KDP HTML
+                                  Edit / Raw KDP HTML
                                 </button>
                               </div>
                             </div>
@@ -8300,13 +8300,24 @@ export default function App() {
                             <div 
                               className="p-4 bg-zinc-50 text-zinc-800 rounded-xl text-xs max-h-52 overflow-y-auto leading-relaxed border border-zinc-200 shadow-2xs space-y-2 font-sans"
                               dangerouslySetInnerHTML={{ 
-                                __html: DOMPurify.sanitize(bookDetails.description || assets.metadata?.description_html || '<p className="text-zinc-400 italic">Write or generate a book description in Book Details or Auto-Generate All Assets.</p>') 
+                                __html: DOMPurify.sanitize(bookDetails.description || assets.metadata?.description_html || '<p className="text-zinc-400 italic">Write or generate a book description in Book Details or click "Edit / Raw KDP HTML" above.</p>') 
                               }}
                             />
                           ) : (
-                            <div className="p-4 bg-zinc-900 text-zinc-300 rounded-xl font-mono text-xs whitespace-pre-wrap max-h-52 overflow-y-auto leading-relaxed border border-zinc-800">
-                              {bookDetails.description || assets.metadata?.description_html || 'Write or generate a book description in Book Details or Auto-Generate All Assets.'}
-                            </div>
+                            <textarea
+                              rows={8}
+                              value={bookDetails.description || assets.metadata?.description_html || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setBookDetails(prev => ({ ...prev, description: val }));
+                                setAssets(prev => ({
+                                  ...prev,
+                                  metadata: prev.metadata ? { ...prev.metadata, description_html: val } : prev.metadata
+                                }));
+                              }}
+                              placeholder="Paste or edit your Amazon KDP Book Description (plain text or KDP HTML)..."
+                              className="w-full p-4 bg-zinc-900 text-zinc-100 rounded-xl font-mono text-xs leading-relaxed border border-zinc-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                            />
                           )}
                         </div>
 
