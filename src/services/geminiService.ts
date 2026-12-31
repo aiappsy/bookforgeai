@@ -263,8 +263,8 @@ function extractReferencedChapterIndices(text: string, totalChapters: number): n
   const indices = new Set<number>();
   if (!text || totalChapters <= 0) return [];
 
-  // Match ranges like "kap 3-6", "kapittel 2 til 5", "chapters 4–7"
-  const rangeRegex = /(?:kapittel|kapitlene|kap\.?|chapters?|ch\.?|scene)\s*(\d{1,3})\s*(?:-|–|—|til|to)\s*(\d{1,3})/gi;
+  // Match ranges like "kap 3-6", "kapittel 2 til 5", "chapters 4–7", "chapters 8 through 16"
+  const rangeRegex = /(?:kapittel|kapitlene|kap\.?|chapters?|ch\.?|scene)\s*(\d{1,3})\s*(?:-|–|—|til|to|through|thru)\s*(\d{1,3})/gi;
   let m: RegExpExecArray | null;
   while ((m = rangeRegex.exec(text)) !== null) {
     const start = Math.max(1, parseInt(m[1], 10));
@@ -311,9 +311,15 @@ export async function chatWithSupportAssistant(
       manuscriptBlock += `\nBook Outline (excerpt):\n${manuscriptContext.outline.slice(0, 6000)}\n`;
     }
 
-    // Inject full verbatim text of referenced chapters (or full manuscript up to 130K chars for full-book reviews!)
-    const MAX_MANUSCRIPT_CHARS = 130000;
+    // Inject full verbatim text of referenced chapters (or full manuscript — up to 900K chars for 1M-context Gemini models!)
+    const activeModelHint = (
+      modelOverride?.modelId ||
+      (typeof window !== 'undefined' && getOpenRouterKey() && getSelectedModel() ? getSelectedModel() : getPrimaryTextModel())
+    ).toLowerCase();
+    const isLongContextModel = /gemini|claude|grok-4/.test(activeModelHint);
+    const MAX_MANUSCRIPT_CHARS = isLongContextModel ? 900000 : 350000;
     let usedChars = 0;
+    let includedChapterCount = 0;
 
     if (referencedIndices.length > 0) {
       manuscriptBlock += `\n--- FULL TEXT OF REFERENCED CHAPTER(S) ---\n`;
@@ -324,10 +330,10 @@ export async function chatWithSupportAssistant(
         if (usedChars + safeText.length > MAX_MANUSCRIPT_CHARS) break;
         manuscriptBlock += `\n### CHAPTER ${idx + 1} (id="${ch.id}") — ${ch.title}\n${safeText}\n`;
         usedChars += safeText.length;
+        includedChapterCount++;
       }
     } else if (chapters.length > 0) {
-      // Include active chapter first, then as much of the full manuscript as fits in 130K chars
-      manuscriptBlock += `\n--- MANUSCRIPT CHAPTER CONTENT ---\n`;
+      manuscriptBlock += `\n--- FULL MANUSCRIPT CHAPTER CONTENT ---\n`;
       const ordered = [...chapters.map((c, idx) => ({ c, idx }))];
       for (const { c, idx } of ordered) {
         if (!c.content) continue;
@@ -337,8 +343,10 @@ export async function chatWithSupportAssistant(
         const snippet = safeText.length <= remaining ? safeText : safeText.slice(0, remaining) + '\n[...truncated for length...]';
         manuscriptBlock += `\n### CHAPTER ${idx + 1} (id="${c.id}") — ${c.title}\n${snippet}\n`;
         usedChars += snippet.length;
+        includedChapterCount++;
       }
     }
+    manuscriptBlock += `\n[SYSTEM NOTE: ${includedChapterCount} of ${chapters.length} chapters (${usedChars.toLocaleString()} chars) are loaded directly above. NEVER ask the user to paste chapters into chat! If a multi-chapter edit is too large to fit in one response's output token limit, apply <<<PATCH_CHAPTER:...>>> to the first batch now and simply tell the user to reply "continue" to apply the next batch automatically.]\n`;
   }
 
   const systemInstruction = `You are the Senior Book Editor, Publishing Strategist, and Expert AI Agent inside 'manus' (BookForgeAI).
