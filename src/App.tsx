@@ -2037,23 +2037,12 @@ export default function App() {
   const refreshLibrary = async () => setSavedProjects(await getProjectsList());
 
   // Debounced Auto-saver to protect storage quotas & maintain instant local persistence
-  useEffect(() => {
-    if (!projectId) return;
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [lastSavedTime, setLastSavedTime] = useState<string>('');
 
-    // PREVENT BLANK GHOST DRAFTS: Only auto-save to library index if project has real user content
-    const isCustomTitle = Boolean(bookDetails.title?.trim() && bookDetails.title.trim() !== 'Untitled Project' && bookDetails.title.trim() !== 'Untitled Book' && bookDetails.title.trim() !== 'Untitled Manuscript');
-    const hasChapters = Array.isArray(chapters) && chapters.length > 0;
-    const hasIdea = Boolean(idea?.trim());
-    const hasOutline = Boolean(outline?.trim());
-    const hasResearch = Boolean(research);
-    const hasIllustrations = Boolean(characterBible?.length || chapterIllustrations?.length);
-    const hasRealContent = isCustomTitle || hasChapters || hasIdea || hasOutline || hasResearch || hasIllustrations;
-
-    if (!hasRealContent) {
-      return;
-    }
-
-    const currentData = {
+  const buildCurrentProjectPayload = () => {
+    if (!projectId) return null;
+    return {
       id: projectId,
       title: bookDetails.title?.trim() || assets?.metadata?.title || (chapters.length > 0 ? chapters[0].title : null) || (idea ? idea.substring(0, 30) + '...' : 'Untitled Manuscript'),
       updatedAt: Date.now(),
@@ -2070,12 +2059,64 @@ export default function App() {
       characterBible,
       chapterIllustrations
     };
+  };
+
+  const handleManualSave = async () => {
+    const payload = buildCurrentProjectPayload();
+    if (!payload) return;
+    setSaveStatus('saving');
+    try {
+      saveEmergencySnapshot(payload);
+      await saveProject(payload);
+      refreshLibrary();
+      setSaveStatus('saved');
+      setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    } catch (err) {
+      console.error('Manual save failed:', err);
+      setSaveStatus('idle');
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (projectId) {
+          e.preventDefault();
+          void handleManualSave();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [projectId, idea, category, research, outline, chapters, assets, bookDetails, chats, continuityMemory, characterBible, chapterIllustrations]);
+
+  useEffect(() => {
+    if (!projectId) return;
+
+    // PREVENT BLANK GHOST DRAFTS: Only auto-save to library index if project has real user content
+    const isCustomTitle = Boolean(bookDetails.title?.trim() && bookDetails.title.trim() !== 'Untitled Project' && bookDetails.title.trim() !== 'Untitled Book' && bookDetails.title.trim() !== 'Untitled Manuscript');
+    const hasChapters = Array.isArray(chapters) && chapters.length > 0;
+    const hasIdea = Boolean(idea?.trim());
+    const hasOutline = Boolean(outline?.trim());
+    const hasResearch = Boolean(research);
+    const hasIllustrations = Boolean(characterBible?.length || chapterIllustrations?.length);
+    const hasRealContent = isCustomTitle || hasChapters || hasIdea || hasOutline || hasResearch || hasIllustrations;
+
+    if (!hasRealContent) {
+      return;
+    }
+
+    const currentData = buildCurrentProjectPayload();
+    if (!currentData) return;
 
     saveEmergencySnapshot(currentData);
+    setSaveStatus('saving');
 
     const saveTimer = setTimeout(async () => {
       await saveProject(currentData);
       refreshLibrary();
+      setSaveStatus('saved');
+      setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     }, 1500);
 
     return () => clearTimeout(saveTimer);
@@ -6818,6 +6859,40 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Global Save Project Button + Live Saved Indicator */}
+            {projectId && (
+              <button
+                type="button"
+                onClick={handleManualSave}
+                disabled={saveStatus === 'saving'}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl transition-all shadow-2xs cursor-pointer border ${
+                  saveStatus === 'saving'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : saveStatus === 'saved'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    : 'bg-zinc-900 text-white border-zinc-800 hover:bg-zinc-800'
+                }`}
+                title="Save all manuscript, metadata, and cover changes immediately (Ctrl+S)"
+              >
+                {saveStatus === 'saving' ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                    <span className="hidden sm:inline">Saving...</span>
+                  </>
+                ) : saveStatus === 'saved' ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span className="hidden sm:inline">Saved{lastSavedTime ? ` ${lastSavedTime}` : ''}</span>
+                  </>
+                ) : (
+                  <>
+                    <Save className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Save</span>
+                  </>
+                )}
+              </button>
+            )}
+
             {/* BYOK API Key Quick Button */}
             <button
               onClick={() => {
