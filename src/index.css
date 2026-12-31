@@ -18,3 +18,8 @@
     margin: 0.75in;
   }
 }
+
+.writing-vertical {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+}

@@ -8678,12 +8678,18 @@ export default function App() {
                                             color: spineTextColor,
                                             width: `${Math.max(28, Math.min(60, Math.round(spinePageCount * 0.15)))}px`
                                           }} 
-                                          className="flex flex-col justify-between items-center py-6 border-x border-dashed border-white/20 relative shadow-inner shrink-0 select-none"
+                                          className="flex flex-col justify-between items-center py-6 border-x border-dashed border-white/20 relative shadow-inner shrink-0 select-none overflow-hidden"
                                         >
-                                          <div className="writing-vertical text-[9px] sm:text-[11px] font-bold uppercase tracking-widest text-center truncate max-h-[70%] drop-shadow-sm">
+                                          <div
+                                            style={{ writingMode: 'vertical-rl', textOrientation: 'mixed' }}
+                                            className="writing-vertical text-[9px] sm:text-[11px] font-bold uppercase tracking-widest text-center truncate max-h-[68%] drop-shadow-sm whitespace-nowrap"
+                                          >
                                             {bookDetails.title || 'Book Title'}
                                           </div>
-                                          <div className="writing-vertical text-[8px] sm:text-[9px] font-serif italic tracking-wider opacity-90 truncate max-h-[25%]">
+                                          <div
+                                            style={{ writingMode: 'vertical-rl', textOrientation: 'mixed' }}
+                                            className="writing-vertical text-[8px] sm:text-[9px] font-serif italic tracking-wider opacity-90 truncate max-h-[26%] whitespace-nowrap"
+                                          >
                                             {bookDetails.authorName || user?.displayName || 'Author'}
                                           </div>
                                         </div>
@@ -8774,10 +8780,20 @@ export default function App() {
                                           transform: 'rotateY(-90deg) translateZ(1px)',
                                           transformOrigin: 'left center'
                                         }} 
-                                        className="absolute top-0 bottom-0 left-0 w-8 flex flex-col justify-between items-center py-4 border-r border-zinc-800 shadow-md"
+                                        className="absolute top-0 bottom-0 left-0 w-8 flex flex-col justify-between items-center py-4 border-r border-zinc-800 shadow-md overflow-hidden"
                                       >
-                                        <span className="writing-vertical text-[8px] font-bold uppercase tracking-widest truncate">{bookDetails.title || 'Title'}</span>
-                                        <span className="writing-vertical text-[7px] italic truncate">{bookDetails.authorName || 'Author'}</span>
+                                        <span
+                                          style={{ writingMode: 'vertical-rl', textOrientation: 'mixed' }}
+                                          className="writing-vertical text-[8px] font-bold uppercase tracking-widest truncate max-h-[68%] whitespace-nowrap"
+                                        >
+                                          {bookDetails.title || 'Title'}
+                                        </span>
+                                        <span
+                                          style={{ writingMode: 'vertical-rl', textOrientation: 'mixed' }}
+                                          className="writing-vertical text-[7px] italic truncate max-h-[26%] whitespace-nowrap"
+                                        >
+                                          {bookDetails.authorName || 'Author'}
+                                        </span>
                                       </div>
                                     </div>
                                   </div>
