@@ -7189,11 +7189,11 @@ export default function App() {
                           </div>
                         </div>
                         
-                        <div className="absolute top-3 right-3 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="absolute top-3 right-3">
                           <button
                             onClick={(e) => handleDeleteProject(e, proj.id)}
-                            className="p-1.5 bg-red-50 text-red-600 rounded-md hover:bg-red-100 transition-colors"
-                            title="Move to Trash Bin"
+                            className="p-1.5 bg-zinc-100/90 text-zinc-500 rounded-md hover:bg-red-50 hover:text-red-600 border border-zinc-200/80 hover:border-red-200 transition-colors cursor-pointer"
+                            title="Delete / Move to Trash Bin"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -11133,6 +11133,30 @@ export default function App() {
             onRestoreRevision={(rev) => {
               setChapters(prev => prev.map(c => c.id === vChapter.id ? { ...c, content: rev.content } : c));
               pushHistorySnapshot(`Restored chapter revision: ${rev.label}`);
+            }}
+            onDeleteRevision={(revId) => {
+              setChapters(prev => prev.map(c => {
+                if (c.id !== vChapter.id) return c;
+                const filtered = (c.revisions || []).filter(r => r.id !== revId);
+                return { ...c, revisions: filtered };
+              }));
+            }}
+            onClearOldRevisions={() => {
+              setChapters(prev => prev.map(c => {
+                if (c.id !== vChapter.id) return c;
+                return {
+                  ...c,
+                  revisions: [
+                    {
+                      id: `current-${Date.now()}`,
+                      timestamp: Date.now(),
+                      label: 'Active Draft',
+                      content: c.content,
+                      wordCount: c.content.trim().split(/\s+/).filter(Boolean).length
+                    }
+                  ]
+                };
+              }));
             }}
           />
         );

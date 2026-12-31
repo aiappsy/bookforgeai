@@ -10,7 +10,8 @@ import {
   ShieldCheck,
   ArrowRight,
   Eye,
-  AlertCircle
+  AlertCircle,
+  Trash2
 } from 'lucide-react';
 
 export interface ChapterRevision {
@@ -29,6 +30,8 @@ interface VersionHistoryModalProps {
   revisions: ChapterRevision[];
   currentContent: string;
   onRestoreRevision: (revision: ChapterRevision) => void;
+  onDeleteRevision?: (revisionId: string) => void;
+  onClearOldRevisions?: () => void;
 }
 
 export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
@@ -37,7 +40,9 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
   chapterTitle,
   revisions,
   currentContent,
-  onRestoreRevision
+  onRestoreRevision,
+  onDeleteRevision,
+  onClearOldRevisions
 }) => {
   const [selectedRevisionId, setSelectedRevisionId] = useState<string>(
     revisions.length > 0 ? revisions[revisions.length - 1].id : ''
@@ -101,9 +106,26 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-12 flex-1 overflow-hidden">
           {/* Sidebar List of Revisions */}
           <div className="md:col-span-4 border-r border-zinc-200 bg-zinc-50/70 p-4 overflow-y-auto space-y-3">
-            <h3 className="text-xs font-extrabold text-zinc-500 uppercase tracking-wider px-2">
-              Saved Snapshots
-            </h3>
+            <div className="flex items-center justify-between px-2">
+              <h3 className="text-xs font-extrabold text-zinc-500 uppercase tracking-wider">
+                Saved Snapshots
+              </h3>
+              {onClearOldRevisions && revisions.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (confirm('Delete all older snapshots and keep only the active draft?')) {
+                      onClearOldRevisions();
+                    }
+                  }}
+                  className="text-[10px] font-bold text-red-600 hover:text-red-700 hover:underline flex items-center gap-1 cursor-pointer"
+                  title="Delete all older snapshots"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear Old</span>
+                </button>
+              )}
+            </div>
 
             {revisions.length === 0 ? (
               <div className="p-4 text-center text-xs text-zinc-500 border border-dashed border-zinc-200 rounded-2xl">
@@ -175,6 +197,21 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {onDeleteRevision && revisions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (confirm(`Delete snapshot "${selectedRevision.label}"?`)) {
+                            onDeleteRevision(selectedRevision.id);
+                          }
+                        }}
+                        className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold rounded-xl text-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                        title="Delete this snapshot"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    )}
                     <button
                       onClick={() => handleRestore(selectedRevision)}
                       className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold rounded-xl text-xs transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
