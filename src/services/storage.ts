@@ -92,6 +92,23 @@ async function loadProjectFromIDB(id: string): Promise<ProjectSave | null> {
   });
 }
 
+async function deleteProjectFromIDB(id: string): Promise<void> {
+  if (!id) return;
+  const database = await openImageDB();
+  if (!database || !database.objectStoreNames.contains(IDB_PROJECTS_STORE)) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(IDB_PROJECTS_STORE, 'readwrite');
+      tx.objectStore(IDB_PROJECTS_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 async function listProjectsFromIDB(): Promise<any[]> {
   const database = await openImageDB();
   if (!database || !database.objectStoreNames.contains(IDB_PROJECTS_STORE)) return [];
@@ -294,47 +311,34 @@ export const moveToTrash = async (id: string): Promise<TrashItem | null> => {
     if (raw) {
       try { projData = JSON.parse(raw); } catch (e) {}
     }
-    
+
     if (!projData) {
       projData = await loadProject(id);
     }
 
-    if (!projData) return null;
-
-    const chaps = Array.isArray(projData.chapters) ? projData.chapters : [];
+    const chaps = projData && Array.isArray(projData.chapters) ? projData.chapters : [];
     let wordCount = 0;
     chaps.forEach((c: any) => {
       if (c?.content) wordCount += c.content.trim().split(/\s+/).filter(Boolean).length;
     });
 
-    const trashItem: TrashItem = {
-      id: projData.id,
-      title: projData.title || projData.bookDetails?.title || 'Untitled Manuscript',
-      deletedAt: Date.now(),
-      updatedAt: projData.updatedAt || Date.now(),
-      category: projData.category || 'non_fiction',
-      chapterCount: chaps.length,
-      wordCount,
-      idea: projData.idea || '',
-      data: projData
-    };
-
-    // 1. Add to Trash Bin
-    const trashList = await getTrashList();
-    const filteredTrash = trashList.filter(t => t.id !== id);
-    filteredTrash.unshift(trashItem);
-    localStorage.setItem('kdp_trash_bin', JSON.stringify(filteredTrash.slice(0, 100)));
-
-    // 2. Remove from active projects index & local storage
-    localStorage.removeItem(`kdp_project_${id}`);
-    const indexRaw = localStorage.getItem('kdp_projects_index');
-    if (indexRaw) {
-      const idxList = JSON.parse(indexRaw);
-      const updatedIdx = idxList.filter((p: any) => p.id !== id);
-      localStorage.setItem('kdp_projects_index', JSON.stringify(updatedIdx));
+    // Always remove from active storage FIRST (LocalStorage + IndexedDB + Emergency + Firestore)
+    // so deletion NEVER fails due to localStorage quota limits on large 60k+ word books!
+    try {
+      localStorage.removeItem(`kdp_project_${id}`);
+      localStorage.removeItem(`kdp_emergency_${id}`);
+      const indexRaw = localStorage.getItem('kdp_projects_index');
+      if (indexRaw) {
+        const idxList = JSON.parse(indexRaw);
+        const updatedIdx = idxList.filter((p: any) => p.id !== id);
+        localStorage.setItem('kdp_projects_index', JSON.stringify(updatedIdx));
+      }
+    } catch (e) {
+      console.warn('LocalStorage cleanup warning:', e);
     }
 
-    // 3. Mark in Firestore or delete doc if applicable
+    await deleteProjectFromIDB(id);
+
     if (!isFirestoreQuotaExceeded && auth.currentUser) {
       try {
         await deleteDoc(doc(db, 'projects', id));
@@ -343,6 +347,46 @@ export const moveToTrash = async (id: string): Promise<TrashItem | null> => {
           isFirestoreQuotaExceeded = true;
         }
       }
+    }
+
+    const trashItem: TrashItem = {
+      id,
+      title: projData?.title || projData?.bookDetails?.title || 'Deleted Manuscript',
+      deletedAt: Date.now(),
+      updatedAt: projData?.updatedAt || Date.now(),
+      category: projData?.category || 'non_fiction',
+      chapterCount: chaps.length,
+      wordCount,
+      idea: projData?.idea || '',
+      data: projData || ({ id, title: 'Deleted Manuscript', updatedAt: Date.now() } as ProjectSave)
+    };
+
+    // Best-effort Trash Bin save (gracefully handles 5MB localStorage quota by stripping heavy base64 assets or trimming old trash)
+    try {
+      const trashList = await getTrashList();
+      const filteredTrash = trashList.filter(t => t.id !== id);
+      const safeData = projData
+        ? {
+            ...projData,
+            assets: projData.assets ? { ...projData.assets, coverUrl: undefined, audioUrl: undefined } : undefined,
+            chapterIllustrations: undefined
+          }
+        : trashItem.data;
+      const compactTrashItem: TrashItem = { ...trashItem, data: safeData };
+      filteredTrash.unshift(compactTrashItem);
+      try {
+        localStorage.setItem('kdp_trash_bin', JSON.stringify(filteredTrash.slice(0, 20)));
+      } catch {
+        // Quota tight: keep only latest 5 compact items, or metadata-only if still too big
+        try {
+          localStorage.setItem('kdp_trash_bin', JSON.stringify(filteredTrash.slice(0, 5)));
+        } catch {
+          const metaOnly = filteredTrash.slice(0, 10).map(t => ({ ...t, data: { id: t.id, title: t.title, updatedAt: t.updatedAt } as ProjectSave }));
+          localStorage.setItem('kdp_trash_bin', JSON.stringify(metaOnly));
+        }
+      }
+    } catch (e) {
+      console.warn('Trash bin save skipped due to storage quota:', e);
     }
 
     return trashItem;
@@ -383,6 +427,7 @@ export const permanentlyDeleteFromTrash = async (id: string) => {
 
     localStorage.removeItem(`kdp_project_${id}`);
     localStorage.removeItem(`kdp_emergency_${id}`);
+    await deleteProjectFromIDB(id);
 
     if (!isFirestoreQuotaExceeded && auth.currentUser) {
       try {
